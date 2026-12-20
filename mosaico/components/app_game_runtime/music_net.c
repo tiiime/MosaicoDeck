@@ -1088,18 +1088,20 @@ void music_net_suspend(music_net_handle_t net)
     atomic_store(&net->resume_hold, true);
     net->resume_hold_since_ms = monotonic_ms();
     atomic_store(&net->suspend_requested, true);
-    if (net->task) {
-        for (int i = 0; i < 150 && !atomic_load(&net->suspended_ack); ++i) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-        }
-    }
+    /* Cut Wi-Fi first so RF/TCP activity cannot keep the chip out of light sleep. */
     if (net->wifi_started) {
         (void)esp_wifi_disconnect();
         (void)esp_wifi_stop();
         net->wifi_started = false;
     }
+    if (net->task) {
+        for (int i = 0; i < 300 && !atomic_load(&net->suspended_ack); ++i) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
     xEventGroupClearBits(net->wifi_events, WIFI_BIT_CONNECTED);
-    ESP_LOGI(TAG, "Network suspended; holding last snapshot for wake display");
+    ESP_LOGI(TAG, "Network suspended (ack=%d); holding last snapshot for wake display",
+             (int)atomic_load(&net->suspended_ack));
 }
 
 void music_net_resume(music_net_handle_t net)
@@ -1120,6 +1122,9 @@ void music_net_resume(music_net_handle_t net)
     }
     music_command_msg_t refresh = {.cmd = MUSIC_CMD_REFRESH, .value = 0};
     (void)music_net_send_command(net, refresh);
+    if (net->asset_task) {
+        xTaskNotifyGive(net->asset_task);
+    }
     if (net->resume_sem) {
         xSemaphoreGive(net->resume_sem);
     }

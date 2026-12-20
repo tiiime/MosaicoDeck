@@ -1394,19 +1394,42 @@ static void enter_low_power_sleep(host_state_t *st)
         .intr_type = GPIO_INTR_DISABLE,
     };
     (void)gpio_config(&cfg);
-    esp_err_t err = gpio_wakeup_enable(TOP_BUTTON_GPIO, GPIO_INTR_LOW_LEVEL);
-    if (err == ESP_OK) {
-        err = esp_sleep_enable_gpio_wakeup();
-    }
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Wake source setup failed: %s", esp_err_to_name(err));
+
+    /* The press that triggered sleep is still low; wait for release so the
+     * low-level wake source does not immediately wake the chip again. */
+    while (gpio_get_level(TOP_BUTTON_GPIO) == 0) {
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 
-    esp_light_sleep_start();
+    uint32_t causes = 0;
+    for (;;) {
+        esp_err_t err = gpio_wakeup_enable(TOP_BUTTON_GPIO, GPIO_INTR_LOW_LEVEL);
+        if (err == ESP_OK) {
+            err = esp_sleep_enable_gpio_wakeup();
+        }
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Wake source setup failed: %s", esp_err_to_name(err));
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
 
-    const uint32_t causes = (uint32_t)esp_sleep_get_wakeup_causes();
-    (void)gpio_wakeup_disable(TOP_BUTTON_GPIO);
-    (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+        esp_err_t sleep_err = esp_light_sleep_start();
+        causes = (uint32_t)esp_sleep_get_wakeup_causes();
+        (void)gpio_wakeup_disable(TOP_BUTTON_GPIO);
+        (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+
+        bool button_woke = ((causes & BIT(ESP_SLEEP_WAKEUP_GPIO)) != 0);
+        if (sleep_err == ESP_OK && button_woke) {
+            break;
+        }
+        if (gpio_get_level(TOP_BUTTON_GPIO) == 0) {
+            break; /* button level is low even if cause bit was reported oddly */
+        }
+        /* Spurious/non-button wake (or rejected sleep): keep the panel off and
+         * re-enter light sleep until the top button is actually pressed. */
+        ESP_LOGD(TAG, "Ignoring non-button wake (err=%s causes=0x%08lx); sleeping again",
+                 esp_err_to_name(sleep_err), (unsigned long)causes);
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
     ESP_LOGI(TAG, "Woke from light sleep (causes=0x%08lx)", (unsigned long)causes);
 
     display_sleep(false);
