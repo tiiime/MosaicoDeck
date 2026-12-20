@@ -59,6 +59,9 @@ void music_net_suspend(music_net_handle_t handle);
 /** Resume Wi-Fi/WebSocket after wake and request an immediate host state refresh. */
 void music_net_resume(music_net_handle_t handle);
 
+/** Restore a persisted snapshot before start (deep-sleep wake display). */
+void music_net_restore_snapshot(music_net_handle_t handle, const music_snapshot_t *snap);
+
 void music_net_delete(music_net_handle_t handle);
 
 void music_net_get_snapshot(music_net_handle_t handle, music_snapshot_t *out);

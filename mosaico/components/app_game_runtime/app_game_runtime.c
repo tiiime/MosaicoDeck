@@ -21,6 +21,7 @@
 
 #ifdef RAYLIB_LITE_GAME_NATIVE
 #include "driver/gpio.h"
+#include "driver/rtc_io.h"
 #include "esp_board_manager_includes.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
@@ -40,6 +41,18 @@ static const char *NVS_NAMESPACE_LOCAL = "music_net";
 
 #define TOP_BUTTON_GPIO GPIO_NUM_7
 #define TOP_BUTTON_DEBOUNCE_FRAMES 3U
+#define LIGHT_SLEEP_TO_DEEP_US (60ULL * 1000000ULL)
+#define WAKE_GLYPH_MAX_BYTES 16000U
+#define WAKE_COVER_MAX_BYTES 22000U
+#define WAKE_SNAPSHOT_MAGIC 0x57414B45u
+#define WAKE_SNAPSHOT_VERSION 1u
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t reserved;
+    music_snapshot_t snap;
+} wake_snapshot_record_t;
 #endif
 
 /* --- UI/UX Pro Max: Dark Mode (OLED) + Pixel Art Palette (Zero Rounded Corners) --- */
@@ -82,6 +95,10 @@ typedef struct {
     uint16_t auto_lock_saved;
     bool top_button_latched;
     uint8_t top_button_ticks;
+    uint8_t *wake_glyph_pack;
+    size_t wake_glyph_size;
+    uint8_t *wake_cover_jpeg;
+    size_t wake_cover_size;
 #endif
 } host_state_t;
 
@@ -507,15 +524,27 @@ static void on_net_asset_cb(music_asset_kind_t kind, const void *data, size_t si
         uint8_t *copy = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!copy) return;
         memcpy(copy, data, size);
+        uint8_t *wake_copy = NULL;
+        if (size <= WAKE_GLYPH_MAX_BYTES) {
+            wake_copy = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (wake_copy) memcpy(wake_copy, data, size);
+        }
         if (xSemaphoreTake(st->lock, pdMS_TO_TICKS(50)) == pdTRUE) {
             free(st->pending_glyph_pack);
             st->pending_glyph_pack = copy;
             st->pending_glyph_size = size;
             st->pending_glyph_ready = true;
+            if (wake_copy) {
+                free(st->wake_glyph_pack);
+                st->wake_glyph_pack = wake_copy;
+                st->wake_glyph_size = size;
+                wake_copy = NULL;
+            }
             xSemaphoreGive(st->lock);
         } else {
             free(copy);
         }
+        free(wake_copy);
         return;
     }
 
@@ -529,14 +558,150 @@ static void on_net_asset_cb(music_asset_kind_t kind, const void *data, size_t si
         return;
     }
 
+    uint8_t *wake_copy = NULL;
+    const size_t cover_cap = (kind == MUSIC_ASSET_COVER_HD) ? WAKE_COVER_MAX_BYTES : 12000U;
+    if (size <= cover_cap) {
+        wake_copy = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (wake_copy) memcpy(wake_copy, data, size);
+    }
+
     if (xSemaphoreTake(st->lock, pdMS_TO_TICKS(50)) == pdTRUE) {
         if (st->pending_cover_ready) music_rgb565_free(&st->pending_cover);
         st->pending_cover = decoded;
         st->pending_cover_ready = true;
+        if (wake_copy) {
+            free(st->wake_cover_jpeg);
+            st->wake_cover_jpeg = wake_copy;
+            st->wake_cover_size = size;
+            wake_copy = NULL;
+        }
         xSemaphoreGive(st->lock);
     } else {
         music_rgb565_free(&decoded);
     }
+    free(wake_copy);
+}
+
+static void swap_cover_texture(host_state_t *st, music_rgb565_tex_t *next);
+
+static void persist_wake_state(host_state_t *st)
+{
+    if (!st->net) return;
+    music_snapshot_t snap;
+    music_net_get_snapshot(st->net, &snap);
+    const uint64_t now = monotonic_ms();
+    snap.elapsed_ms = music_snapshot_elapsed_ms(&snap, now);
+    snap.snapshot_ms = now;
+
+    nvs_handle_t nvs = 0;
+    if (nvs_open(NVS_NAMESPACE_LOCAL, NVS_READWRITE, &nvs) != ESP_OK) {
+        ESP_LOGW(TAG, "NVS open failed; skipping wake snapshot persistence");
+        return;
+    }
+    (void)nvs_erase_key(nvs, "wk_snap");
+    (void)nvs_erase_key(nvs, "wk_glyph");
+    (void)nvs_erase_key(nvs, "wk_cover");
+    (void)nvs_commit(nvs);
+
+    wake_snapshot_record_t rec = {
+        .magic = WAKE_SNAPSHOT_MAGIC,
+        .version = WAKE_SNAPSHOT_VERSION,
+        .reserved = 0,
+        .snap = snap,
+    };
+    esp_err_t err = nvs_set_blob(nvs, "wk_snap", &rec, sizeof(rec));
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Persist wake snapshot failed: %s", esp_err_to_name(err));
+    }
+    size_t glyph_size = 0;
+    size_t cover_size = 0;
+    if (xSemaphoreTake(st->lock, pdMS_TO_TICKS(200)) == pdTRUE) {
+        if (st->wake_glyph_pack && st->wake_glyph_size > 0 &&
+            st->wake_glyph_size <= WAKE_GLYPH_MAX_BYTES) {
+            glyph_size = st->wake_glyph_size;
+            err = nvs_set_blob(nvs, "wk_glyph", st->wake_glyph_pack, glyph_size);
+            if (err != ESP_OK) {
+                (void)nvs_erase_key(nvs, "wk_glyph");
+                glyph_size = 0;
+                ESP_LOGW(TAG, "Persist wake glyphs failed: %s", esp_err_to_name(err));
+            }
+        }
+        if (st->wake_cover_jpeg && st->wake_cover_size > 0 &&
+            st->wake_cover_size <= WAKE_COVER_MAX_BYTES) {
+            cover_size = st->wake_cover_size;
+            err = nvs_set_blob(nvs, "wk_cover", st->wake_cover_jpeg, cover_size);
+            if (err != ESP_OK) {
+                (void)nvs_erase_key(nvs, "wk_cover");
+                cover_size = 0;
+                ESP_LOGW(TAG, "Persist wake cover failed: %s", esp_err_to_name(err));
+            }
+        }
+        xSemaphoreGive(st->lock);
+    }
+    (void)nvs_commit(nvs);
+    nvs_close(nvs);
+    ESP_LOGI(TAG, "Persisted wake state: snap=%u glyph=%u cover=%u bytes",
+             (unsigned)sizeof(rec), (unsigned)glyph_size, (unsigned)cover_size);
+}
+
+static bool restore_wake_state(host_state_t *st, music_snapshot_t *out_snap)
+{
+    nvs_handle_t nvs = 0;
+    if (nvs_open(NVS_NAMESPACE_LOCAL, NVS_READONLY, &nvs) != ESP_OK) {
+        return false;
+    }
+    wake_snapshot_record_t rec;
+    size_t rec_len = sizeof(rec);
+    if (nvs_get_blob(nvs, "wk_snap", &rec, &rec_len) != ESP_OK ||
+        rec_len != sizeof(rec) || rec.magic != WAKE_SNAPSHOT_MAGIC ||
+        rec.version != WAKE_SNAPSHOT_VERSION) {
+        nvs_close(nvs);
+        return false;
+    }
+
+    size_t len = 0;
+    if (nvs_get_blob(nvs, "wk_glyph", NULL, &len) == ESP_OK &&
+        len > 0 && len <= WAKE_GLYPH_MAX_BYTES) {
+        uint8_t *buf = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (buf) {
+            size_t got = len;
+            if (nvs_get_blob(nvs, "wk_glyph", buf, &got) == ESP_OK) {
+                (void)music_glyph_cache_ingest(st->glyphs, buf, got);
+            }
+            free(buf);
+        }
+    }
+    len = 0;
+    if (nvs_get_blob(nvs, "wk_cover", NULL, &len) == ESP_OK &&
+        len > 0 && len <= WAKE_COVER_MAX_BYTES) {
+        uint8_t *buf = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (buf) {
+            size_t got = len;
+            if (nvs_get_blob(nvs, "wk_cover", buf, &got) == ESP_OK) {
+                music_rgb565_tex_t tex = {0};
+                if (music_jpeg_decode_rgb565(buf, got, &tex) == ESP_OK) {
+                    swap_cover_texture(st, &tex);
+                }
+            }
+            free(buf);
+        }
+    }
+    nvs_close(nvs);
+
+    nvs = 0;
+    if (nvs_open(NVS_NAMESPACE_LOCAL, NVS_READWRITE, &nvs) == ESP_OK) {
+        (void)nvs_erase_key(nvs, "wk_snap");
+        (void)nvs_erase_key(nvs, "wk_glyph");
+        (void)nvs_erase_key(nvs, "wk_cover");
+        (void)nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+
+    *out_snap = rec.snap;
+    out_snap->snapshot_ms = monotonic_ms();
+    out_snap->timestamp_ms = 0;
+    ESP_LOGI(TAG, "Restored wake state: track=%s", out_snap->has_track ? "yes" : "no");
+    return true;
 }
 
 static void start_native_network(host_state_t *st)
@@ -558,6 +723,12 @@ static void start_native_network(host_state_t *st)
     app_game_set_auto_lock_seconds(st->game, auto_lock_s);
     st->auto_lock_saved = app_game_get_auto_lock_seconds(st->game);
 
+    music_snapshot_t restored_snap;
+    const bool restored = restore_wake_state(st, &restored_snap);
+    if (restored) {
+        app_game_set_music(st->game, &restored_snap, monotonic_ms());
+    }
+
     char shared_ssid[33] = {0};
     char shared_pass[65] = {0};
     if (mosaico_shared_get("wifi_ssid", shared_ssid, sizeof(shared_ssid)) == ESP_OK &&
@@ -578,6 +749,9 @@ static void start_native_network(host_state_t *st)
         .state_ctx = st,
     };
     if (music_net_create(&net_cfg, &st->net) == ESP_OK) {
+        if (restored) {
+            music_net_restore_snapshot(st->net, &restored_snap);
+        }
         (void)music_net_start(st->net);
     }
     mbedtls_platform_zeroize(shared_ssid, sizeof(shared_ssid));
@@ -1302,6 +1476,12 @@ static void shutdown(void *value)
     music_rgb565_free(&st->pending_cover);
     free(st->pending_glyph_pack);
     st->pending_glyph_pack = NULL;
+#ifdef RAYLIB_LITE_GAME_NATIVE
+    free(st->wake_glyph_pack);
+    st->wake_glyph_pack = NULL;
+    free(st->wake_cover_jpeg);
+    st->wake_cover_jpeg = NULL;
+#endif
     music_glyph_cache_destroy(st->glyphs);
     st->glyphs = NULL;
     app_game_destroy(&st->game);
@@ -1326,6 +1506,7 @@ static void input(void *value, const raylib_lite_game_input_v1_t *event)
 #ifdef RAYLIB_LITE_GAME_NATIVE
 static void top_button_init(host_state_t *st)
 {
+    (void)rtc_gpio_deinit(TOP_BUTTON_GPIO);
     const gpio_config_t cfg = {
         .pin_bit_mask = BIT64(TOP_BUTTON_GPIO),
         .mode = GPIO_MODE_INPUT,
@@ -1401,11 +1582,33 @@ static void enter_low_power_sleep(host_state_t *st)
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 
+    const uint64_t sleep_start_us = (uint64_t)esp_timer_get_time();
     uint32_t causes = 0;
     for (;;) {
+        uint64_t elapsed_us = (uint64_t)esp_timer_get_time() - sleep_start_us;
+        if (elapsed_us >= LIGHT_SLEEP_TO_DEEP_US) {
+            ESP_LOGI(TAG, "Sleep exceeded 60s: escalating to deep sleep");
+            persist_wake_state(st);
+            (void)rtc_gpio_init(TOP_BUTTON_GPIO);
+            (void)rtc_gpio_set_direction(TOP_BUTTON_GPIO, RTC_GPIO_MODE_INPUT_ONLY);
+            (void)rtc_gpio_pullup_en(TOP_BUTTON_GPIO);
+            (void)rtc_gpio_pulldown_dis(TOP_BUTTON_GPIO);
+            (void)esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+            esp_err_t deep_err = esp_sleep_enable_ext1_wakeup_io(
+                BIT64(TOP_BUTTON_GPIO), ESP_EXT1_WAKEUP_ANY_LOW);
+            if (deep_err != ESP_OK) {
+                ESP_LOGW(TAG, "Deep-sleep wake setup failed: %s", esp_err_to_name(deep_err));
+            }
+            esp_deep_sleep_start();
+        }
+        uint64_t remaining_us = LIGHT_SLEEP_TO_DEEP_US - elapsed_us;
+
         esp_err_t err = gpio_wakeup_enable(TOP_BUTTON_GPIO, GPIO_INTR_LOW_LEVEL);
         if (err == ESP_OK) {
             err = esp_sleep_enable_gpio_wakeup();
+        }
+        if (err == ESP_OK) {
+            err = esp_sleep_enable_timer_wakeup(remaining_us);
         }
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "Wake source setup failed: %s", esp_err_to_name(err));
@@ -1416,6 +1619,7 @@ static void enter_low_power_sleep(host_state_t *st)
         causes = (uint32_t)esp_sleep_get_wakeup_causes();
         (void)gpio_wakeup_disable(TOP_BUTTON_GPIO);
         (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+        (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
 
         bool button_woke = ((causes & BIT(ESP_SLEEP_WAKEUP_GPIO)) != 0);
         if (sleep_err == ESP_OK && button_woke) {
@@ -1423,6 +1627,10 @@ static void enter_low_power_sleep(host_state_t *st)
         }
         if (gpio_get_level(TOP_BUTTON_GPIO) == 0) {
             break; /* button level is low even if cause bit was reported oddly */
+        }
+        if (sleep_err == ESP_OK && (causes & BIT(ESP_SLEEP_WAKEUP_TIMER))) {
+            /* Full 60s timer elapsed. */
+            continue;
         }
         /* Spurious/non-button wake (or rejected sleep): keep the panel off and
          * re-enter light sleep until the top button is actually pressed. */

@@ -981,6 +981,7 @@ esp_err_t music_net_start(music_net_handle_t net)
     }
     if (!net->config.wifi_ssid || !net->config.wifi_ssid[0]) {
         ESP_LOGW(TAG, "No saved Wi-Fi credentials; configure Wi-Fi in Vibe Mode");
+        atomic_store(&net->resume_hold, false);
         set_conn_status(net, MUSIC_CONN_DISCONNECTED, "Set Wi-Fi in menuconfig");
         return ESP_OK;
     }
@@ -1078,6 +1079,18 @@ void music_net_stop(music_net_handle_t net)
         (void)esp_wifi_stop();
         net->wifi_started = false;
     }
+}
+
+void music_net_restore_snapshot(music_net_handle_t net, const music_snapshot_t *snap)
+{
+    if (!net || !snap) {
+        return;
+    }
+    xSemaphoreTake(net->mutex, portMAX_DELAY);
+    net->snapshot = *snap;
+    xSemaphoreGive(net->mutex);
+    atomic_store(&net->resume_hold, true);
+    net->resume_hold_since_ms = monotonic_ms();
 }
 
 void music_net_suspend(music_net_handle_t net)
