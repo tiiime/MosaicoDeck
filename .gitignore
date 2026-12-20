@@ -11,3 +11,6 @@ mac/build/
 mac/.swiftpm/
 
 # Mosaico project build/cache rules live in mosaico/.gitignore
+
+# Release artifacts
+/dist/
