@@ -1604,7 +1604,10 @@ static void enter_low_power_sleep(host_state_t *st)
             (void)rtc_gpio_set_direction(TOP_BUTTON_GPIO, RTC_GPIO_MODE_INPUT_ONLY);
             (void)rtc_gpio_pullup_en(TOP_BUTTON_GPIO);
             (void)rtc_gpio_pulldown_dis(TOP_BUTTON_GPIO);
-            (void)esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+            /* EXT1 wake uses the pad hold feature and does not need RTC_PERIPH.
+             * Keeping RTC_PERIPH powered keeps the RTC safety WDT running during
+             * deep sleep, which resets the chip after 1s with a WDT reset. */
+            (void)esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_OFF);
             esp_err_t deep_err = esp_sleep_enable_ext1_wakeup_io(
                 BIT64(TOP_BUTTON_GPIO), ESP_EXT1_WAKEUP_ANY_LOW);
             if (deep_err != ESP_OK) {
