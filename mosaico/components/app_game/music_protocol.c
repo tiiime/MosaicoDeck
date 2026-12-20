@@ -637,6 +637,9 @@ size_t music_protocol_format_command(music_command_msg_t msg,
                            "{\"type\":\"cmd\",\"cmd\":\"queue_play\",\"index\":%ld}",
                            (long)msg.value);
         break;
+    case MUSIC_CMD_REFRESH:
+        written = snprintf(out, out_len, "{\"type\":\"cmd\",\"cmd\":\"refresh\"}");
+        break;
     case MUSIC_CMD_RECONNECT:
         return 0;
     }

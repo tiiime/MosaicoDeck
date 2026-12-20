@@ -20,7 +20,11 @@
 #include "raylib_lite_renderer_draw.h"
 
 #ifdef RAYLIB_LITE_GAME_NATIVE
+#include "driver/gpio.h"
+#include "esp_board_manager_includes.h"
+#include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
+#include "esp_sleep.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -29,9 +33,13 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "private/music_net.h"
+#include "raylib_lite_raylib_port.h"
 
 static const char *TAG = "music_raylib";
 static const char *NVS_NAMESPACE_LOCAL = "music_net";
+
+#define TOP_BUTTON_GPIO GPIO_NUM_7
+#define TOP_BUTTON_DEBOUNCE_FRAMES 3U
 #endif
 
 /* --- UI/UX Pro Max: Dark Mode (OLED) + Pixel Art Palette (Zero Rounded Corners) --- */
@@ -72,6 +80,8 @@ typedef struct {
     music_snapshot_t net_snap;
     atomic_bool state_dirty;
     uint16_t auto_lock_saved;
+    bool top_button_latched;
+    uint8_t top_button_ticks;
 #endif
 } host_state_t;
 
@@ -1229,6 +1239,10 @@ static void render_drawer_page(const host_state_t *st,
 
 /* --- Raylib Lite Game Module Lifecycle --- */
 
+#ifdef RAYLIB_LITE_GAME_NATIVE
+static void top_button_init(host_state_t *st);
+#endif
+
 static int initialize(void *value, const char *asset_root)
 {
     (void)asset_root;
@@ -1254,6 +1268,7 @@ static int initialize(void *value, const char *asset_root)
 #ifdef RAYLIB_LITE_GAME_NATIVE
     st->lock = xSemaphoreCreateMutex();
     atomic_init(&st->state_dirty, false);
+    top_button_init(st);
     start_native_network(st);
 #else
     app_game_load_demo_state(st->game);
@@ -1308,6 +1323,124 @@ static void input(void *value, const raylib_lite_game_input_v1_t *event)
     }
 }
 
+#ifdef RAYLIB_LITE_GAME_NATIVE
+static void top_button_init(host_state_t *st)
+{
+    const gpio_config_t cfg = {
+        .pin_bit_mask = BIT64(TOP_BUTTON_GPIO),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    esp_err_t err = gpio_config(&cfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Top button GPIO%d init failed: %s", (int)TOP_BUTTON_GPIO,
+                 esp_err_to_name(err));
+    }
+    st->top_button_latched = (gpio_get_level(TOP_BUTTON_GPIO) == 0);
+    st->top_button_ticks = 0;
+}
+
+static esp_lcd_panel_handle_t top_button_display_panel(void)
+{
+    dev_display_lcd_handles_t *lcd = NULL;
+    if (esp_board_manager_get_device_handle("display_lcd", (void **)&lcd) != ESP_OK ||
+        !lcd) {
+        return NULL;
+    }
+    return lcd->panel_handle;
+}
+
+static void display_sleep(bool sleep)
+{
+    esp_lcd_panel_handle_t panel = top_button_display_panel();
+    if (!panel) {
+        return;
+    }
+    if (sleep) {
+        (void)esp_lcd_panel_disp_on_off(panel, false);
+        esp_err_t err = esp_lcd_panel_disp_sleep(panel, true);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Display sleep failed: %s", esp_err_to_name(err));
+        }
+    } else {
+        esp_err_t err = esp_lcd_panel_disp_sleep(panel, false);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Display wake failed: %s", esp_err_to_name(err));
+        }
+        (void)esp_lcd_panel_disp_on_off(panel, true);
+    }
+}
+
+static void enter_low_power_sleep(host_state_t *st)
+{
+    ESP_LOGI(TAG, "Top button: locking screen and entering light sleep");
+
+    /* Let the last presented frame finish, then power down the panel. */
+    (void)raylib_lite_raylib_port_flush(400);
+    display_sleep(true);
+
+    /* Keep RAM/snapshot untouched so wake can paint stale data immediately. */
+    if (st->net) {
+        music_net_suspend(st->net);
+    }
+
+    const gpio_config_t cfg = {
+        .pin_bit_mask = BIT64(TOP_BUTTON_GPIO),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    (void)gpio_config(&cfg);
+    esp_err_t err = gpio_wakeup_enable(TOP_BUTTON_GPIO, GPIO_INTR_LOW_LEVEL);
+    if (err == ESP_OK) {
+        err = esp_sleep_enable_gpio_wakeup();
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Wake source setup failed: %s", esp_err_to_name(err));
+    }
+
+    esp_light_sleep_start();
+
+    const uint32_t causes = (uint32_t)esp_sleep_get_wakeup_causes();
+    (void)gpio_wakeup_disable(TOP_BUTTON_GPIO);
+    (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+    ESP_LOGI(TAG, "Woke from light sleep (causes=0x%08lx)", (unsigned long)causes);
+
+    display_sleep(false);
+    if (st->net) {
+        music_net_resume(st->net);
+    }
+    atomic_store(&st->state_dirty, true);
+}
+
+static void poll_top_button(host_state_t *st)
+{
+    const int level = gpio_get_level(TOP_BUTTON_GPIO);
+    if (st->top_button_latched) {
+        if (level != 0) {
+            st->top_button_latched = false;
+        }
+        st->top_button_ticks = 0;
+        return;
+    }
+    if (level == 0) {
+        if (st->top_button_ticks < TOP_BUTTON_DEBOUNCE_FRAMES) {
+            st->top_button_ticks++;
+        }
+        if (st->top_button_ticks >= TOP_BUTTON_DEBOUNCE_FRAMES) {
+            st->top_button_ticks = 0;
+            st->top_button_latched = true;
+            enter_low_power_sleep(st);
+        }
+    } else {
+        st->top_button_ticks = 0;
+    }
+}
+#endif
+
 static void update(void *value)
 {
     host_state_t *st = value;
@@ -1315,6 +1448,7 @@ static void update(void *value)
 
 #ifdef RAYLIB_LITE_GAME_NATIVE
     app_game_set_now_ms(st->game, monotonic_ms());
+    poll_top_button(st);
 #endif
 
 #ifdef RAYLIB_LITE_GAME_NATIVE

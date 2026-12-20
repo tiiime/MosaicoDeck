@@ -43,6 +43,7 @@ typedef enum {
     MUSIC_CMD_QUEUE_PAGE_NEXT,
     MUSIC_CMD_QUEUE_SYNC,
     MUSIC_CMD_QUEUE_PLAY,
+    MUSIC_CMD_REFRESH,
 } music_command_t;
 
 typedef struct {

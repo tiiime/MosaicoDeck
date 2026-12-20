@@ -355,6 +355,9 @@ final class MusicCore {
         switch rawCmd {
         case "ping":
             return (true, "pong")
+        case "refresh":
+            pollOnce(forceBroadcast: true)
+            return (true, "refreshed")
         case "set_source", "switch_source":
             var target = ""
             if let src = payload["source"] as? String {

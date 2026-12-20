@@ -4,6 +4,7 @@ ESP-Mosaico Raylib Lite application for Mosaico Deck. It displays the music curr
 
 ## Features
 
+- Top button (GPIO7): short press locks the screen and enters light sleep with Wi-Fi/panel suspended; press again to wake, instantly showing the cached old screen and requesting a fresh host state.
 - Full-bleed album cover page with auto-hiding HUD; tap once to wake controls, long-press to lock/unlock, swipe left/right for previous/next track.
 - Settings page: transport controls, volume slider, source selector (Auto / NetEase / Bodian), auto-lock timeout selector (Off / 10s / 30s / 1min, persisted in NVS) and reconnect button.
 - Lyrics page: synchronized lyrics with automatic wrapping, dynamic row heights, frame-accurate local line timing, auto-hiding HUD for full-screen lyrics, left/right swipe to switch Lyrics/Queue when available, and a lighter cover-visible background scrim.

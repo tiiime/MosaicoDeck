@@ -70,11 +70,16 @@ struct music_net_t {
     QueueHandle_t cmd_queue;
     TaskHandle_t task;
     TaskHandle_t asset_task;
+    SemaphoreHandle_t resume_sem;
     esp_netif_t *sta_netif;
     esp_event_handler_instance_t wifi_handler;
     esp_event_handler_instance_t ip_handler;
     atomic_bool stop_requested;
     atomic_bool reconnect_requested;
+    atomic_bool suspend_requested;
+    atomic_bool suspended_ack;
+    atomic_bool resume_hold;
+    uint64_t resume_hold_since_ms;
     bool wifi_started;
     bool mdns_ready;
 
@@ -117,10 +122,16 @@ static void set_conn_status(music_net_handle_t net,
                             music_conn_state_t state,
                             const char *status_text)
 {
+    if (atomic_load(&net->resume_hold) && state != MUSIC_CONN_CONNECTED) {
+        return;
+    }
     xSemaphoreTake(net->mutex, portMAX_DELAY);
     net->snapshot.conn_state = state;
     if (status_text) {
         snprintf(net->snapshot.status_text, sizeof(net->snapshot.status_text), "%s", status_text);
+    }
+    if (state == MUSIC_CONN_CONNECTED) {
+        atomic_store(&net->resume_hold, false);
     }
     xSemaphoreGive(net->mutex);
     notify_state_changed(net);
@@ -228,6 +239,9 @@ static bool json_extract_string(const char *json, const char *key, char *out, si
 static void on_wifi_event(void *ctx, esp_event_base_t base, int32_t id, void *data)
 {
     music_net_handle_t net = ctx;
+    if (atomic_load(&net->suspend_requested)) {
+        return;
+    }
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         set_conn_status(net, MUSIC_CONN_WIFI_CONNECTING, "Wi-Fi connecting...");
         (void)esp_wifi_connect();
@@ -676,7 +690,8 @@ static void run_ws_session(music_net_handle_t net, int sock)
     ESP_LOGI(TAG, "WebSocket connected to %s (device %.24s)", status_buf, net->device_id);
 
     bool denied = false;
-    while (!atomic_load(&net->stop_requested) && !atomic_load(&net->reconnect_requested)) {
+    while (!atomic_load(&net->stop_requested) && !atomic_load(&net->reconnect_requested) &&
+           !atomic_load(&net->suspend_requested)) {
         flush_queued_commands(net, sock);
         if (atomic_load(&net->reconnect_requested)) {
             break;
@@ -794,6 +809,7 @@ static void run_ws_session(music_net_handle_t net, int sock)
                 net->rx_snapshot.conn_state = MUSIC_CONN_CONNECTED;
                 snprintf(net->rx_snapshot.status_text, sizeof(net->rx_snapshot.status_text), "%s",
                          status_buf);
+                atomic_store(&net->resume_hold, false);
                 xSemaphoreTake(net->mutex, portMAX_DELAY);
                 net->snapshot = net->rx_snapshot;
                 xSemaphoreGive(net->mutex);
@@ -841,21 +857,57 @@ static int try_direct_or_discover(music_net_handle_t net)
     return -1;
 }
 
+static void park_while_suspended(music_net_handle_t net)
+{
+    atomic_store(&net->suspended_ack, true);
+    xSemaphoreTake(net->resume_sem, portMAX_DELAY);
+    atomic_store(&net->suspended_ack, false);
+}
+
+static void interruptible_delay(music_net_handle_t net, uint32_t ms)
+{
+    uint32_t waited = 0;
+    while (waited < ms && !atomic_load(&net->stop_requested) &&
+           !atomic_load(&net->suspend_requested)) {
+        uint32_t step = (ms - waited) > 50u ? 50u : (ms - waited);
+        vTaskDelay(pdMS_TO_TICKS(step));
+        waited += step;
+    }
+}
+
 static void music_net_task(void *arg)
 {
     music_net_handle_t net = arg;
     uint32_t backoff_ms = 600u;
 
     while (!atomic_load(&net->stop_requested)) {
+        if (atomic_load(&net->suspend_requested)) {
+            park_while_suspended(net);
+            continue;
+        }
         EventBits_t bits = xEventGroupWaitBits(net->wifi_events, WIFI_BIT_CONNECTED,
                                                pdFALSE, pdTRUE, pdMS_TO_TICKS(300));
+        if (atomic_load(&net->stop_requested)) {
+            break;
+        }
+        if (atomic_load(&net->suspend_requested)) {
+            continue;
+        }
         if ((bits & WIFI_BIT_CONNECTED) == 0) {
+            if (atomic_load(&net->resume_hold) &&
+                monotonic_ms() - net->resume_hold_since_ms > 6000u) {
+                atomic_store(&net->resume_hold, false);
+                set_conn_status(net, MUSIC_CONN_DISCOVERING, "Searching Mac Core...");
+            }
             continue;
         }
 
         atomic_store(&net->reconnect_requested, false);
         int sock = try_direct_or_discover(net);
         if (sock < 0) {
+            if (atomic_load(&net->suspend_requested)) {
+                continue;
+            }
             char msg[MUSIC_STR_STATUS_MAX];
             if (net->resolved_host[0]) {
                 snprintf(msg, sizeof(msg), "Retry %.30s:%u",
@@ -864,7 +916,7 @@ static void music_net_task(void *arg)
                 snprintf(msg, sizeof(msg), "Mac Core not found");
             }
             set_conn_status(net, MUSIC_CONN_DISCOVERING, msg);
-            vTaskDelay(pdMS_TO_TICKS(backoff_ms));
+            interruptible_delay(net, backoff_ms);
             if (backoff_ms < 4000u) {
                 backoff_ms *= 2u;
             }
@@ -874,9 +926,12 @@ static void music_net_task(void *arg)
         backoff_ms = 600u;
         run_ws_session(net, sock);
         close(sock);
+        if (atomic_load(&net->suspend_requested)) {
+            continue;
+        }
         if (!atomic_load(&net->stop_requested)) {
             set_conn_status(net, MUSIC_CONN_DISCONNECTED, "Disconnected - retrying");
-            vTaskDelay(pdMS_TO_TICKS(400));
+            interruptible_delay(net, 400);
         }
     }
 
@@ -907,7 +962,8 @@ esp_err_t music_net_create(const music_net_config_t *config,
     net->mutex = xSemaphoreCreateMutex();
     net->wifi_events = xEventGroupCreate();
     net->cmd_queue = xQueueCreate(NET_CMD_QUEUE_LEN, sizeof(music_command_msg_t));
-    if (!net->mutex || !net->wifi_events || !net->cmd_queue) {
+    net->resume_sem = xSemaphoreCreateBinary();
+    if (!net->mutex || !net->wifi_events || !net->cmd_queue || !net->resume_sem) {
         music_net_delete(net);
         return ESP_ERR_NO_MEM;
     }
@@ -1011,6 +1067,9 @@ void music_net_stop(music_net_handle_t net)
         return;
     }
     atomic_store(&net->stop_requested, true);
+    if (net->resume_sem) {
+        xSemaphoreGive(net->resume_sem);
+    }
     if (net->asset_task) {
         xTaskNotifyGive(net->asset_task);
     }
@@ -1019,6 +1078,52 @@ void music_net_stop(music_net_handle_t net)
         (void)esp_wifi_stop();
         net->wifi_started = false;
     }
+}
+
+void music_net_suspend(music_net_handle_t net)
+{
+    if (!net) {
+        return;
+    }
+    atomic_store(&net->resume_hold, true);
+    net->resume_hold_since_ms = monotonic_ms();
+    atomic_store(&net->suspend_requested, true);
+    if (net->task) {
+        for (int i = 0; i < 150 && !atomic_load(&net->suspended_ack); ++i) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
+    if (net->wifi_started) {
+        (void)esp_wifi_disconnect();
+        (void)esp_wifi_stop();
+        net->wifi_started = false;
+    }
+    xEventGroupClearBits(net->wifi_events, WIFI_BIT_CONNECTED);
+    ESP_LOGI(TAG, "Network suspended; holding last snapshot for wake display");
+}
+
+void music_net_resume(music_net_handle_t net)
+{
+    if (!net) {
+        return;
+    }
+    atomic_store(&net->resume_hold, true);
+    net->resume_hold_since_ms = monotonic_ms();
+    atomic_store(&net->suspend_requested, false);
+    if (!net->wifi_started && net->config.wifi_ssid && net->config.wifi_ssid[0]) {
+        esp_err_t err = esp_wifi_start();
+        if (err == ESP_OK) {
+            net->wifi_started = true;
+        } else {
+            ESP_LOGW(TAG, "Wi-Fi resume failed: %s", esp_err_to_name(err));
+        }
+    }
+    music_command_msg_t refresh = {.cmd = MUSIC_CMD_REFRESH, .value = 0};
+    (void)music_net_send_command(net, refresh);
+    if (net->resume_sem) {
+        xSemaphoreGive(net->resume_sem);
+    }
+    ESP_LOGI(TAG, "Network resume requested; snapshot held until host refresh");
 }
 
 void music_net_delete(music_net_handle_t net)
@@ -1037,6 +1142,9 @@ void music_net_delete(music_net_handle_t net)
     }
     if (net->cmd_queue) {
         vQueueDelete(net->cmd_queue);
+    }
+    if (net->resume_sem) {
+        vSemaphoreDelete(net->resume_sem);
     }
     if (net->wifi_events) {
         vEventGroupDelete(net->wifi_events);

@@ -53,6 +53,12 @@ esp_err_t music_net_start(music_net_handle_t handle);
 
 void music_net_stop(music_net_handle_t handle);
 
+/** Suspend Wi-Fi/WebSocket while keeping the last snapshot for instant wake display. */
+void music_net_suspend(music_net_handle_t handle);
+
+/** Resume Wi-Fi/WebSocket after wake and request an immediate host state refresh. */
+void music_net_resume(music_net_handle_t handle);
+
 void music_net_delete(music_net_handle_t handle);
 
 void music_net_get_snapshot(music_net_handle_t handle, music_snapshot_t *out);
