@@ -1,0 +1,99 @@
+name: Build and Release macOS App
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (for example 1.0.0)'
+        required: true
+        default: '1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            TAG="${GITHUB_REF_NAME}"
+          else
+            VERSION="${{ inputs.version }}"
+            TAG="v${VERSION}"
+          fi
+          if [[ -z "${VERSION}" ]]; then
+            echo "Version is empty" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build app bundle (universal)
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd mac
+          UNIVERSAL=1 ./scripts/build_app.sh
+          APP="build/MosaicoDeck.app"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION}" "$APP/Contents/Info.plist"
+          codesign --force --deep --sign - "$APP"
+          lipo -info "$APP/Contents/MacOS/MosaicoDeck"
+
+      - name: Package DMG
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd mac
+          APP="build/MosaicoDeck.app"
+          STAGE="build/dmg"
+          DMG="build/MosaicoDeck-${VERSION}.dmg"
+          rm -rf "$STAGE" "$DMG" "${DMG}.sha256"
+          mkdir -p "$STAGE"
+          cp -R "$APP" "$STAGE/MosaicoDeck.app"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "MosaicoDeck ${VERSION}" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+          (cd build && shasum -a 256 "MosaicoDeck-${VERSION}.dmg" > "MosaicoDeck-${VERSION}.dmg.sha256")
+          cp "build/MosaicoDeck-${VERSION}.dmg.sha256" "${DMG}.sha256"
+          ls -lh "$DMG" "${DMG}.sha256"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MosaicoDeck-${{ steps.version.outputs.version }}-macOS
+          path: |
+            mac/build/MosaicoDeck-${{ steps.version.outputs.version }}.dmg
+            mac/build/MosaicoDeck-${{ steps.version.outputs.version }}.dmg.sha256
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          DMG="mac/build/MosaicoDeck-${VERSION}.dmg"
+          SHA="${DMG}.sha256"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG" "$SHA" --clobber
+          else
+            gh release create "$TAG" "$DMG" "$SHA" \
+              --title "MosaicoDeck ${VERSION}" \
+              --notes "MosaicoDeck ${VERSION} macOS universal build (Apple Silicon + Intel)."
+          fi

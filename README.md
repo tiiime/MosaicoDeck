@@ -63,7 +63,7 @@ MosaicoDeck/
 
 ### 1. macOS 客户端
 
-要求：macOS 13+、Swift 5.9+（Xcode Command Line Tools）。
+可直接从 [GitHub Releases](https://github.com/tiiime/MosaicoDeck/releases/latest) 下载最新 DMG；也可以本地构建。要求：macOS 13+、Swift 5.9+（Xcode Command Line Tools）。
 
 ```sh
 cd mac
