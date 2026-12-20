@@ -23,6 +23,11 @@
 #include "driver/gpio.h"
 #include "driver/rtc_io.h"
 #include "esp_board_manager_includes.h"
+#include "esp_phy_init.h"
+#include "esp_rom_sys.h"
+#include "esp_system.h"
+#include "hal/wdt_hal.h"
+#include "soc/rtc.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
@@ -38,6 +43,26 @@
 
 static const char *TAG = "music_raylib";
 static const char *NVS_NAMESPACE_LOCAL = "music_net";
+
+#define REBOOT_DIAG_MAGIC 0x44494147u
+#define REBOOT_DIAG_KEY "diag"
+
+typedef struct {
+    uint32_t magic;
+    uint32_t stage;
+    int32_t raw_reset;
+    int32_t esp_reset;
+    uint32_t wake_causes;
+    int32_t sleep_err;
+    uint32_t sleep_causes;
+    uint32_t aux;
+} reboot_diag_t;
+
+static reboot_diag_t s_prev_diag;
+static bool s_prev_diag_valid;
+static reboot_diag_t s_cur_diag;
+static bool s_diag_ready;
+static int64_t s_last_diag_log_ms;
 
 #define TOP_BUTTON_GPIO GPIO_NUM_7
 #define TOP_BUTTON_DEBOUNCE_FRAMES 3U
@@ -586,6 +611,68 @@ static void on_net_asset_cb(music_asset_kind_t kind, const void *data, size_t si
 
 static void swap_cover_texture(host_state_t *st, music_rgb565_tex_t *next);
 
+static void diag_store_locked(reboot_diag_t *rec)
+{
+    nvs_handle_t nvs = 0;
+    if (nvs_open(NVS_NAMESPACE_LOCAL, NVS_READWRITE, &nvs) != ESP_OK) return;
+    (void)nvs_set_blob(nvs, REBOOT_DIAG_KEY, rec, sizeof(*rec));
+    (void)nvs_commit(nvs);
+    nvs_close(nvs);
+}
+
+static void diag_mark(uint32_t stage, int32_t sleep_err, uint32_t sleep_causes, uint32_t aux)
+{
+    if (!s_diag_ready) return;
+    s_cur_diag.stage = stage;
+    s_cur_diag.sleep_err = sleep_err;
+    s_cur_diag.sleep_causes = sleep_causes;
+    s_cur_diag.aux = aux;
+    diag_store_locked(&s_cur_diag);
+}
+
+static void arm_rtc_wdt_for_slow_wake(void)
+{
+    /* esp_deep_sleep_start() arms the RTC WDT with a 1 s safety timeout unless it
+     * already sees the WDT enabled. Keep it enabled with a longer timeout so the
+     * bootloader has time to reconfigure it after an EXT1 deep-sleep wake. */
+    wdt_hal_context_t ctx = RWDT_HAL_CONTEXT_DEFAULT();
+    wdt_hal_init(&ctx, WDT_RWDT, 0, false);
+    const uint32_t ticks = (uint32_t)(30ULL * (uint64_t)rtc_clk_slow_freq_get_hz());
+    wdt_hal_write_protect_disable(&ctx);
+    wdt_hal_config_stage(&ctx, WDT_STAGE0, ticks, WDT_STAGE_ACTION_RESET_RTC);
+    wdt_hal_enable(&ctx);
+    wdt_hal_write_protect_enable(&ctx);
+}
+
+static void diag_boot(void)
+{
+    s_prev_diag_valid = false;
+    s_prev_diag = (reboot_diag_t){0};
+    nvs_handle_t nvs = 0;
+    if (nvs_open(NVS_NAMESPACE_LOCAL, NVS_READWRITE, &nvs) != ESP_OK) return;
+    reboot_diag_t prev = {0};
+    size_t len = sizeof(prev);
+    if (nvs_get_blob(nvs, REBOOT_DIAG_KEY, &prev, &len) == ESP_OK &&
+        len == sizeof(prev) && prev.magic == REBOOT_DIAG_MAGIC) {
+        s_prev_diag = prev;
+        s_prev_diag_valid = true;
+    }
+    s_cur_diag = (reboot_diag_t){
+        .magic = REBOOT_DIAG_MAGIC,
+        .stage = 100,
+        .raw_reset = (int32_t)esp_rom_get_reset_reason(0),
+        .esp_reset = (int32_t)esp_reset_reason(),
+        .wake_causes = (uint32_t)esp_sleep_get_wakeup_causes(),
+        .sleep_err = 0,
+        .sleep_causes = 0,
+        .aux = (uint32_t)(esp_timer_get_time() / 1000LL),
+    };
+    (void)nvs_set_blob(nvs, REBOOT_DIAG_KEY, &s_cur_diag, sizeof(s_cur_diag));
+    (void)nvs_commit(nvs);
+    nvs_close(nvs);
+    s_diag_ready = true;
+}
+
 static void persist_wake_state(host_state_t *st)
 {
     if (!st->net) return;
@@ -714,6 +801,7 @@ static bool restore_wake_state(host_state_t *st, music_snapshot_t *out_snap,
 
 static void start_native_network(host_state_t *st)
 {
+    esp_log_level_set("wifi", ESP_LOG_WARN);
     esp_err_t nvs_err = nvs_flash_init();
     if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES || nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         (void)nvs_flash_erase();
@@ -722,6 +810,7 @@ static void start_native_network(host_state_t *st)
     if (nvs_err != ESP_OK) {
         ESP_LOGW(TAG, "nvs_flash_init failed: %s", esp_err_to_name(nvs_err));
     }
+    diag_boot();
     uint16_t auto_lock_s = 0;
     nvs_handle_t app_nvs = 0;
     if (nvs_open(NVS_NAMESPACE_LOCAL, NVS_READONLY, &app_nvs) == ESP_OK) {
@@ -734,11 +823,13 @@ static void start_native_network(host_state_t *st)
     music_snapshot_t restored_snap;
     app_page_t restored_page = APP_PAGE_COVER;
     bool restored_queue_tab = false;
+    const int64_t restore_start_us = esp_timer_get_time();
     const bool restored = restore_wake_state(st, &restored_snap, &restored_page, &restored_queue_tab);
     if (restored) {
         app_game_set_music(st->game, &restored_snap, monotonic_ms());
         app_game_restore_page(st->game, restored_page, restored_queue_tab);
     }
+    diag_mark(101, 0, 0, (uint32_t)((esp_timer_get_time() - restore_start_us) / 1000LL));
 
     char shared_ssid[33] = {0};
     char shared_pass[65] = {0};
@@ -1569,6 +1660,7 @@ static void enter_low_power_sleep(host_state_t *st)
 {
     ESP_LOGI(TAG, "Top button: locking screen and entering light sleep");
 
+    diag_mark(1, 0, 0, (uint32_t)(esp_timer_get_time() / 1000LL));
     /* Let the last presented frame finish, then power down the panel. */
     (void)raylib_lite_raylib_port_flush(400);
     display_sleep(true);
@@ -1577,6 +1669,7 @@ static void enter_low_power_sleep(host_state_t *st)
     if (st->net) {
         music_net_suspend(st->net);
     }
+    diag_mark(2, 0, 0, (uint32_t)(esp_timer_get_time() / 1000LL));
 
     const gpio_config_t cfg = {
         .pin_bit_mask = BIT64(TOP_BUTTON_GPIO),
@@ -1592,6 +1685,7 @@ static void enter_low_power_sleep(host_state_t *st)
     while (gpio_get_level(TOP_BUTTON_GPIO) == 0) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
+    diag_mark(3, 0, 0, (uint32_t)(esp_timer_get_time() / 1000LL));
 
     const uint64_t sleep_start_us = (uint64_t)esp_timer_get_time();
     uint32_t causes = 0;
@@ -1599,20 +1693,24 @@ static void enter_low_power_sleep(host_state_t *st)
         uint64_t elapsed_us = (uint64_t)esp_timer_get_time() - sleep_start_us;
         if (elapsed_us >= LIGHT_SLEEP_TO_DEEP_US) {
             ESP_LOGI(TAG, "Sleep exceeded 60s: escalating to deep sleep");
+            diag_mark(6, 0, causes, (uint32_t)(elapsed_us / 1000ULL));
             persist_wake_state(st);
+            diag_mark(7, 0, causes, 0);
             (void)rtc_gpio_init(TOP_BUTTON_GPIO);
             (void)rtc_gpio_set_direction(TOP_BUTTON_GPIO, RTC_GPIO_MODE_INPUT_ONLY);
             (void)rtc_gpio_pullup_en(TOP_BUTTON_GPIO);
             (void)rtc_gpio_pulldown_dis(TOP_BUTTON_GPIO);
-            /* EXT1 wake uses the pad hold feature and does not need RTC_PERIPH.
-             * Keeping RTC_PERIPH powered keeps the RTC safety WDT running during
-             * deep sleep, which resets the chip after 1s with a WDT reset. */
-            (void)esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_OFF);
             esp_err_t deep_err = esp_sleep_enable_ext1_wakeup_io(
                 BIT64(TOP_BUTTON_GPIO), ESP_EXT1_WAKEUP_ANY_LOW);
             if (deep_err != ESP_OK) {
                 ESP_LOGW(TAG, "Deep-sleep wake setup failed: %s", esp_err_to_name(deep_err));
             }
+            arm_rtc_wdt_for_slow_wake();
+            /* esp_wifi_stop() disables the PHY and its common clock. Re-enable PHY
+             * state before deep sleep so IDF's phy_close_rf()/phy_xpd_tsens()
+             * hooks run normally instead of spinning with the PHY clock off. */
+            esp_phy_enable(PHY_MODEM_WIFI);
+            diag_mark(8, (int32_t)deep_err, causes, 0);
             esp_deep_sleep_start();
         }
         uint64_t remaining_us = LIGHT_SLEEP_TO_DEEP_US - elapsed_us;
@@ -1629,8 +1727,11 @@ static void enter_low_power_sleep(host_state_t *st)
             vTaskDelay(pdMS_TO_TICKS(50));
         }
 
+        diag_mark(4, 0, causes, (uint32_t)(remaining_us / 1000ULL));
         esp_err_t sleep_err = esp_light_sleep_start();
         causes = (uint32_t)esp_sleep_get_wakeup_causes();
+        diag_mark(5, (int32_t)sleep_err, causes,
+                  (uint32_t)(((uint64_t)esp_timer_get_time() - sleep_start_us) / 1000ULL));
         (void)gpio_wakeup_disable(TOP_BUTTON_GPIO);
         (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
         (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
@@ -1653,11 +1754,13 @@ static void enter_low_power_sleep(host_state_t *st)
         vTaskDelay(pdMS_TO_TICKS(10));
     }
     ESP_LOGI(TAG, "Woke from light sleep (causes=0x%08lx)", (unsigned long)causes);
+    diag_mark(9, 0, causes, 0);
 
     display_sleep(false);
     if (st->net) {
         music_net_resume(st->net);
     }
+    diag_mark(10, 0, causes, 0);
     atomic_store(&st->state_dirty, true);
 }
 
@@ -1697,6 +1800,25 @@ static void update(void *value)
 #endif
 
 #ifdef RAYLIB_LITE_GAME_NATIVE
+    const int64_t diag_now_ms = esp_timer_get_time() / 1000LL;
+    if (s_diag_ready && (s_last_diag_log_ms == 0 ||
+                         diag_now_ms - s_last_diag_log_ms >= 10000)) {
+        s_last_diag_log_ms = diag_now_ms;
+        ESP_LOGW(TAG,
+                 "RSTDIAG cur[raw=0x%lx esp=%ld wake=0x%lx stage=%lu] prev[v=%d stage=%lu raw=0x%lx esp=%ld wake=0x%lx err=%ld causes=0x%lx aux=%lu]",
+                 (unsigned long)s_cur_diag.raw_reset,
+                 (long)s_cur_diag.esp_reset,
+                 (unsigned long)s_cur_diag.wake_causes,
+                 (unsigned long)s_cur_diag.stage,
+                 s_prev_diag_valid ? 1 : 0,
+                 (unsigned long)s_prev_diag.stage,
+                 (unsigned long)s_prev_diag.raw_reset,
+                 (long)s_prev_diag.esp_reset,
+                 (unsigned long)s_prev_diag.wake_causes,
+                 (long)s_prev_diag.sleep_err,
+                 (unsigned long)s_prev_diag.sleep_causes,
+                 (unsigned long)s_prev_diag.aux);
+    }
     if (st->lock && xSemaphoreTake(st->lock, 0) == pdTRUE) {
         if (st->pending_glyph_ready) {
             (void)music_glyph_cache_ingest(st->glyphs, st->pending_glyph_pack,

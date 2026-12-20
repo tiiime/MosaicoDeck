@@ -80,6 +80,7 @@ struct music_net_t {
     atomic_bool suspended_ack;
     atomic_bool resume_hold;
     uint64_t resume_hold_since_ms;
+    bool wifi_configured;
     bool wifi_started;
     bool mdns_ready;
 
@@ -96,6 +97,7 @@ struct music_net_t {
 
     /* Owned solely by music_net_task */
     char ws_rx_buf[NET_WS_RX_CAP];
+    char static_host[64];
     char resolved_host[64];
     uint16_t resolved_port;
     char cached_host[64];
@@ -828,8 +830,8 @@ static int try_direct_or_discover(music_net_handle_t net)
     /* Fast path 1: explicit static host or last working NVS-cached host (1.2s timeout). */
     const char *fast_host = NULL;
     uint16_t fast_port = net->config.port ? net->config.port : 19780u;
-    if (net->config.static_host && net->config.static_host[0]) {
-        fast_host = net->config.static_host;
+    if (net->static_host[0]) {
+        fast_host = net->static_host;
     } else if (net->cached_host[0]) {
         fast_host = net->cached_host;
         fast_port = net->cached_port ? net->cached_port : fast_port;
@@ -895,7 +897,7 @@ static void music_net_task(void *arg)
         }
         if ((bits & WIFI_BIT_CONNECTED) == 0) {
             if (atomic_load(&net->resume_hold) &&
-                monotonic_ms() - net->resume_hold_since_ms > 6000u) {
+                monotonic_ms() - net->resume_hold_since_ms > 10000u) {
                 atomic_store(&net->resume_hold, false);
                 set_conn_status(net, MUSIC_CONN_DISCOVERING, "Searching Mac Core...");
             }
@@ -954,6 +956,10 @@ esp_err_t music_net_create(const music_net_config_t *config,
         return ESP_ERR_NO_MEM;
     }
     net->config = *config;
+    if (config->static_host && config->static_host[0]) {
+        snprintf(net->static_host, sizeof(net->static_host), "%s", config->static_host);
+    }
+    net->config.static_host = NULL;
     net->snapshot.conn_state = MUSIC_CONN_DISCONNECTED;
     net->snapshot.volume_percent = -1;
     snprintf(net->snapshot.source_mode, sizeof(net->snapshot.source_mode), "auto");
@@ -1038,7 +1044,11 @@ esp_err_t music_net_start(music_net_handle_t net)
         return err;
     }
     (void)esp_wifi_set_ps(WIFI_PS_NONE);
+    net->wifi_configured = true;
     net->wifi_started = true;
+    /* Caller may wipe/free credential buffers right after music_net_start(). */
+    net->config.wifi_ssid = NULL;
+    net->config.wifi_password = NULL;
 
     if (net->config.enable_mdns) {
         esp_err_t mdns_err = mdns_init();
@@ -1098,6 +1108,9 @@ void music_net_suspend(music_net_handle_t net)
     if (!net) {
         return;
     }
+    if (net->resume_sem) {
+        (void)xSemaphoreTake(net->resume_sem, 0);
+    }
     atomic_store(&net->resume_hold, true);
     net->resume_hold_since_ms = monotonic_ms();
     atomic_store(&net->suspend_requested, true);
@@ -1125,10 +1138,12 @@ void music_net_resume(music_net_handle_t net)
     atomic_store(&net->resume_hold, true);
     net->resume_hold_since_ms = monotonic_ms();
     atomic_store(&net->suspend_requested, false);
-    if (!net->wifi_started && net->config.wifi_ssid && net->config.wifi_ssid[0]) {
+    if (!net->wifi_started && net->wifi_configured) {
         esp_err_t err = esp_wifi_start();
         if (err == ESP_OK) {
             net->wifi_started = true;
+            (void)esp_wifi_set_ps(WIFI_PS_NONE);
+            ESP_LOGI(TAG, "Wi-Fi restarted on wake");
         } else {
             ESP_LOGW(TAG, "Wi-Fi resume failed: %s", esp_err_to_name(err));
         }
@@ -1141,7 +1156,8 @@ void music_net_resume(music_net_handle_t net)
     if (net->resume_sem) {
         xSemaphoreGive(net->resume_sem);
     }
-    ESP_LOGI(TAG, "Network resume requested; snapshot held until host refresh");
+    ESP_LOGI(TAG, "Network resume requested (wifi_started=%d); snapshot held until host refresh",
+             net->wifi_started ? 1 : 0);
 }
 
 void music_net_delete(music_net_handle_t net)
