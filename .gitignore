@@ -1,0 +1,13 @@
+.DS_Store
+.gateway/
+.codex-runs/
+*.dmg
+__pycache__/
+*.py[cod]
+
+# macOS client
+mac/.build/
+mac/build/
+mac/.swiftpm/
+
+# Mosaico project build/cache rules live in mosaico/.gitignore

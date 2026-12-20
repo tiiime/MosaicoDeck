@@ -1,0 +1,1457 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#include <math.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "include/app_game_runtime.h"
+#include "../app_game/include/app_game.h"
+#include "../app_game/include/music_glyphs.h"
+#include "../app_game/include/music_pixel_font.h"
+#include "private/game_config.h"
+#include "private/mosaico_connect_glyphs.h"
+#include "private/mosaico_connect_qr.h"
+#include "private/music_jpeg.h"
+#include "raylib_lite_raylib.h"
+#include "raylib_lite_renderer_draw.h"
+
+#ifdef RAYLIB_LITE_GAME_NATIVE
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "mbedtls/platform_util.h"
+#include "mosaico_shared.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+#include "private/music_net.h"
+
+static const char *TAG = "music_raylib";
+static const char *NVS_NAMESPACE_LOCAL = "music_net";
+#endif
+
+/* --- UI/UX Pro Max: Dark Mode (OLED) + Pixel Art Palette (Zero Rounded Corners) --- */
+#define PX_BG           ((Color){9, 9, 16, 255})       /* True OLED dark indigo-black */
+#define PX_SURFACE      ((Color){20, 20, 34, 242})     /* Deck card fill */
+#define PX_SURFACE_ALT  ((Color){28, 28, 48, 245})     /* Interactive button fill */
+#define PX_SURFACE_HI   ((Color){40, 20, 24, 248})     /* Active track highlight */
+#define PX_BORDER       ((Color){54, 54, 88, 255})     /* Hard 2px pixel border */
+#define PX_BEVEL        ((Color){78, 78, 122, 255})    /* 16-bit top-left specular edge */
+#define PX_SHADOW       ((Color){0, 0, 0, 210})        /* Hard pixel drop shadow */
+#define PX_ACCENT       ((Color){255, 107, 74, 255})   /* Primary coral audio accent */
+#define PX_ACCENT_DARK  ((Color){166, 56, 36, 255})    /* Pressed / shadow accent */
+#define PX_MINT         ((Color){34, 197, 94, 255})    /* Connected / active signal LED */
+#define PX_AMBER        ((Color){251, 191, 36, 255})   /* Connecting / peak meter LED */
+#define PX_WHITE        ((Color){248, 250, 252, 255})  /* Crisp high-contrast text */
+#define PX_SEC          ((Color){174, 186, 210, 255})  /* Secondary metadata */
+#define PX_MUTED        ((Color){106, 118, 146, 255})  /* Dimmed context / ticks */
+
+typedef struct {
+    app_game_handle_t game;
+    music_glyph_cache_t *glyphs;
+
+    /* Active RGB565 backing buffer + registered Raylib Lite texture */
+    music_rgb565_tex_t cover_buf;
+    raylib_lite_renderer_texture_t cover_tex;
+    bool has_cover_tex;
+
+    /* Pending handoff from background asset task (native ESP32) */
+    music_rgb565_tex_t pending_cover;
+    bool pending_cover_ready;
+    uint8_t *pending_glyph_pack;
+    size_t pending_glyph_size;
+    bool pending_glyph_ready;
+
+#ifdef RAYLIB_LITE_GAME_NATIVE
+    music_net_handle_t net;
+    SemaphoreHandle_t lock;
+    music_snapshot_t net_snap;
+    atomic_bool state_dirty;
+    uint16_t auto_lock_saved;
+#endif
+} host_state_t;
+
+static void format_mmss(uint32_t sec, char *buf, size_t cap)
+{
+    uint32_t m = sec / 60u;
+    uint32_t s = sec % 60u;
+    if (m > 99u) m = 99u;
+    snprintf(buf, cap, "%02u:%02u", (unsigned)m, (unsigned)s);
+}
+
+/* --- Sharp 90-Degree Pixel Geometry Primitives (ZERO Rounded Corners!) --- */
+
+static void draw_px_panel(int x, int y, int w, int h, Color bg, Color border, int shadow_px)
+{
+    if (shadow_px > 0) {
+        DrawRectangle(x + shadow_px, y + shadow_px, w, h, PX_SHADOW);
+    }
+    DrawRectangle(x, y, w, h, bg);
+    /* Crisp 2px pixel border */
+    DrawRectangle(x, y, w, 2, border);
+    DrawRectangle(x, y + h - 2, w, 2, border);
+    DrawRectangle(x, y, 2, h, border);
+    DrawRectangle(x + w - 2, y, 2, h, border);
+    /* Subtle 2px top-left inner highlight for tactile hardware feel */
+    DrawRectangle(x + 2, y + 2, w - 4, 2, (Color){255, 255, 255, 16});
+}
+
+static bool point_in_rect(int px, int py, int x, int y, int w, int h)
+{
+    return px >= x && px < (x + w) && py >= y && py < (y + h);
+}
+
+static void draw_px_button(int x, int y, int w, int h, Color bg, Color border, bool pressed)
+{
+    int ox = pressed ? 2 : 0;
+    int oy = pressed ? 2 : 0;
+    if (!pressed) {
+        DrawRectangle(x + 4, y + 4, w, h, PX_SHADOW);
+    }
+    DrawRectangle(x + ox, y + oy, w, h, bg);
+    DrawRectangle(x + ox, y + oy, w, 2, border);
+    DrawRectangle(x + ox, y + oy + h - 2, w, 2, border);
+    DrawRectangle(x + ox, y + oy, 2, h, border);
+    DrawRectangle(x + ox + w - 2, y + oy, 2, h, border);
+    if (!pressed) {
+        DrawRectangle(x + 2, y + 2, w - 4, 2, (Color){255, 255, 255, 26});
+    }
+}
+
+/* --- Exact Integer-Grid Pixel Art Icons (2px Pixel Scale!) --- */
+
+static void draw_px_play(int cx, int cy, int s, Color c)
+{
+    /* Stepped pixel play triangle on exact s-pixel blocks (5 cols wide, 7 rows tall) */
+    int x0 = cx - (s * 5) / 2;
+    int y0 = cy - (s * 7) / 2;
+    DrawRectangle(x0,         y0,         s, s * 7, c);
+    DrawRectangle(x0 + s,     y0 + s,     s, s * 5, c);
+    DrawRectangle(x0 + s * 2, y0 + s * 2, s, s * 3, c);
+    DrawRectangle(x0 + s * 3, y0 + s * 2, s, s * 3, c);
+    DrawRectangle(x0 + s * 4, y0 + s * 3, s, s,     c);
+}
+
+static void draw_px_pause(int cx, int cy, int s, Color c)
+{
+    int x0 = cx - (s * 5) / 2;
+    int y0 = cy - (s * 7) / 2;
+    DrawRectangle(x0,         y0, s * 2, s * 7, c);
+    DrawRectangle(x0 + s * 3, y0, s * 2, s * 7, c);
+}
+
+static void draw_px_next(int cx, int cy, int s, Color c)
+{
+    int x0 = cx - (s * 6) / 2;
+    int y0 = cy - (s * 5) / 2;
+    DrawRectangle(x0,         y0,         s, s * 5, c);
+    DrawRectangle(x0 + s,     y0 + s,     s, s * 3, c);
+    DrawRectangle(x0 + s * 2, y0 + s * 2, s, s,     c);
+    DrawRectangle(x0 + s * 4, y0,         s * 2, s * 5, c);
+}
+
+static void draw_px_prev(int cx, int cy, int s, Color c)
+{
+    int x0 = cx - (s * 6) / 2;
+    int y0 = cy - (s * 5) / 2;
+    DrawRectangle(x0,         y0,         s * 2, s * 5, c);
+    DrawRectangle(x0 + s * 3, y0 + s * 2, s, s,     c);
+    DrawRectangle(x0 + s * 4, y0 + s,     s, s * 3, c);
+    DrawRectangle(x0 + s * 5, y0,         s, s * 5, c);
+}
+
+static void draw_px_speaker(int x, int y, int s, Color c)
+{
+    /* Crisp pixel speaker + sound wave ticks */
+    DrawRectangle(x,         y + s * 2, s * 2, s * 3, c);
+    DrawRectangle(x + s * 2, y + s,     s,     s * 5, c);
+    DrawRectangle(x + s * 3, y,         s,     s * 7, c);
+    DrawRectangle(x + s * 5, y + s * 2, s,     s * 3, c);
+    DrawRectangle(x + s * 7, y + s,     s,     s * 5, c);
+}
+
+static void draw_px_lock(int cx, int cy, int s, Color c, Color bg, bool unlocked)
+{
+    /* 7x8 crisp pixel padlock (closed or raised-shackle open) */
+    int x0 = cx - (s * 7) / 2;
+    int y0 = cy - (s * 8) / 2;
+    /* Shackle */
+    int sy = unlocked ? (y0 - s) : y0;
+    DrawRectangle(x0 + s * 2, sy,         s * 3, s,     c);
+    DrawRectangle(x0 + s,     sy + s,     s,     s * 2, c);
+    if (!unlocked) {
+        DrawRectangle(x0 + s * 5, sy + s, s,     s * 2, c);
+    } else {
+        DrawRectangle(x0 + s * 5, sy + s, s,     s,     c);
+    }
+    /* Solid lock body */
+    DrawRectangle(x0,         y0 + s * 3, s * 7, s * 5, c);
+    /* Keyhole cutout */
+    DrawRectangle(x0 + s * 3, y0 + s * 5, s,     s * 2, bg);
+}
+
+static Color color_mul_alpha(Color c, float factor)
+{
+    int a = (int)((float)c.a * factor);
+    if (a < 0) a = 0;
+    if (a > 255) a = 255;
+    return (Color){c.r, c.g, c.b, (uint8_t)a};
+}
+
+/* --- Crisp Silkscreen Pixel Font (ASCII) + CoreText MGPK (CJK) Renderer --- */
+
+static int silk_scale_for_px(int font_px)
+{
+    if (font_px >= 26) return 4; /* 20px crisp cap height */
+    if (font_px >= 20) return 3; /* 15px crisp cap height */
+    return 2;                    /* 10px crisp cap height */
+}
+
+static int measure_silk_char(uint8_t ch, int scale)
+{
+    if (ch < 0x20u || ch > 0x7Eu) ch = '?';
+    return (int)k_font_silkscreen[ch - 0x20u].adv * scale;
+}
+
+static void draw_silk_char(uint8_t ch, int x, int y, int scale, Color color)
+{
+    if (ch < 0x20u || ch > 0x7Eu) ch = '?';
+    if (ch == ' ') return;
+    const music_px_glyph9_t *g = &k_font_silkscreen[ch - 0x20u];
+    for (int row = 2; row < 8; ++row) {
+        uint8_t bits = g->rows[row];
+        if (bits == 0u) continue;
+        int py = y + (row - 2) * scale;
+        /* Coalesce horizontal pixel runs into wider DrawRectangle calls for max speed! */
+        int col = 0;
+        while (col < 8) {
+            if (bits & (uint8_t)(1u << (7 - col))) {
+                int run = 1;
+                while (col + run < 8 && (bits & (uint8_t)(1u << (7 - (col + run))))) {
+                    ++run;
+                }
+                DrawRectangle(x + col * scale, py, run * scale, scale, color);
+                col += run;
+            } else {
+                ++col;
+            }
+        }
+    }
+}
+
+static int measure_silk_str(const char *s, int scale)
+{
+    int w = 0;
+    while (s && *s && *s != '\n') {
+        w += measure_silk_char((uint8_t)*s, scale);
+        ++s;
+    }
+    return w;
+}
+
+static void draw_silk_str(const char *s, int x, int y, int scale, Color color, bool shadow)
+{
+    if (!s || !*s) return;
+    int px = x;
+    while (*s && *s != '\n') {
+        uint8_t ch = (uint8_t)*s++;
+        if (shadow) {
+            draw_silk_char(ch, px + 2, y + 2, scale, (Color){0, 0, 0, color.a});
+        }
+        draw_silk_char(ch, px, y, scale, color);
+        px += measure_silk_char(ch, scale);
+    }
+}
+
+static int measure_utf8_range_width(const music_glyph_cache_t *gc,
+                                    const char *begin,
+                                    const char *end,
+                                    int font_px)
+{
+    if (!begin || !end || begin >= end) return 0;
+    const int scale = silk_scale_for_px(font_px);
+    int total = 0;
+    const char *p = begin;
+    while (p < end && *p && *p != '\n') {
+        if ((unsigned char)*p <= 0x7Eu) {
+            total += measure_silk_char((uint8_t)*p, scale);
+            ++p;
+        } else {
+            uint32_t cp = music_utf8_next(&p);
+            if (p > end) break;
+            music_glyph_view_t gv;
+            if (gc && music_glyph_cache_lookup(gc, (uint8_t)font_px, cp, &gv)) {
+                total += (int)gv.adv_w;
+            } else {
+                total += font_px;
+            }
+        }
+    }
+    return total;
+}
+
+static void draw_utf8_range(const music_glyph_cache_t *gc,
+                            const char *begin,
+                            const char *end,
+                            int x,
+                            int y,
+                            int font_px,
+                            int max_w,
+                            Color color,
+                            bool center,
+                            bool shadow)
+{
+    if (!begin || !end || begin >= end || color.a == 0) return;
+
+    const int scale = silk_scale_for_px(font_px);
+    int total_w = measure_utf8_range_width(gc, begin, end, font_px);
+    int pen_x = x;
+    if (center && total_w < max_w) {
+        pen_x = x + (max_w - total_w) / 2;
+    }
+    const int limit_x = x + max_w;
+    const int baseline_y = y + (font_px * 4) / 5;
+    /* Align Silkscreen 5*scale cap height cleanly onto the exact same baseline as CJK glyphs! */
+    const int silk_y = baseline_y - 5 * scale;
+
+    const char *p = begin;
+    while (p < end && *p && *p != '\n' && pen_x < limit_x) {
+        if ((unsigned char)*p <= 0x7Eu) {
+            uint8_t ch = (uint8_t)*p++;
+            int cw = measure_silk_char(ch, scale);
+            if (pen_x + cw > limit_x) break;
+            if (shadow) {
+                draw_silk_char(ch, pen_x + 2, silk_y + 2, scale, (Color){0, 0, 0, color.a});
+            }
+            draw_silk_char(ch, pen_x, silk_y, scale, color);
+            pen_x += cw;
+        } else {
+            uint32_t cp = music_utf8_next(&p);
+            if (p > end) break;
+            music_glyph_view_t gv;
+            if (gc && music_glyph_cache_lookup(gc, (uint8_t)font_px, cp, &gv)) {
+                if (pen_x + (int)gv.adv_w > limit_x) break;
+                const int gx0 = pen_x + (int)gv.ofs_x;
+                const int gy0 = baseline_y - (int)gv.ofs_y - (int)gv.box_h;
+                const int stride = (gv.box_w + 1) / 2;
+                for (int gy = 0; gy < (int)gv.box_h; ++gy) {
+                    const uint8_t *row = gv.bitmap_a4 + gy * stride;
+                    int py = gy0 + gy;
+                    if (py < 0 || py >= GAME_HEIGHT) continue;
+                    for (int gx = 0; gx < (int)gv.box_w; ++gx) {
+                        uint8_t byte = row[gx >> 1];
+                        uint8_t nib = (gx & 1) ? (byte & 0x0Fu) : (byte >> 4);
+                        if (nib < 3u) continue;
+                        int px = gx0 + gx;
+                        if (px < 0 || px >= GAME_WIDTH) continue;
+                        uint8_t a = (uint8_t)(((unsigned)nib * 17u * (unsigned)color.a) / 255u);
+                        if (shadow && px + 2 < GAME_WIDTH && py + 2 < GAME_HEIGHT && nib >= 7u) {
+                            DrawPixel(px + 2, py + 2, (Color){0, 0, 0, (uint8_t)(a * 3u / 4u)});
+                        }
+                        DrawPixel(px, py, (Color){color.r, color.g, color.b, a});
+                    }
+                }
+                pen_x += (int)gv.adv_w;
+            } else {
+                pen_x += font_px / 2;
+            }
+        }
+    }
+}
+
+static void draw_utf8_line(const music_glyph_cache_t *gc,
+                           const char *utf8,
+                           int x,
+                           int y,
+                           int font_px,
+                           int max_w,
+                           Color color,
+                           bool center,
+                           bool shadow)
+{
+    if (!utf8 || !*utf8) return;
+    draw_utf8_range(gc, utf8, utf8 + strlen(utf8), x, y, font_px, max_w,
+                    color, center, shadow);
+}
+
+enum {
+    LYRIC_ACTIVE_FONT_PX = 22,
+    LYRIC_INACTIVE_FONT_PX = 18,
+    LYRIC_MAX_TEXT_W = 412,
+    LYRIC_ROW_HEIGHT = 30,
+    LYRIC_BLOCK_GAP = 14,
+    LYRIC_MAX_WRAPPED_ROWS = 16,
+};
+
+typedef struct {
+    const char *start;
+    const char *end;
+} lyric_text_span_t;
+
+static int measure_utf8_cp_advance(const music_glyph_cache_t *gc,
+                                   const char *p,
+                                   const char **next,
+                                   int font_px)
+{
+    if ((unsigned char)*p <= 0x7Eu) {
+        *next = p + 1;
+        return measure_silk_char((uint8_t)*p, silk_scale_for_px(font_px));
+    }
+    const char *q = p;
+    uint32_t cp = music_utf8_next(&q);
+    *next = q;
+    music_glyph_view_t gv;
+    if (gc && music_glyph_cache_lookup(gc, (uint8_t)font_px, cp, &gv)) {
+        return (int)gv.adv_w;
+    }
+    return font_px;
+}
+
+/* Split UTF-8 lyric text into visual rows for the requested font and width. */
+static int wrap_lyric_text(const music_glyph_cache_t *gc,
+                           const char *text,
+                           int font_px,
+                           lyric_text_span_t *rows,
+                           int max_rows)
+{
+    if (!text || !*text || !rows || max_rows <= 0) return 0;
+    int count = 0;
+    const char *p = text;
+    while (*p && count < max_rows) {
+        while (*p == '\n' || *p == '\r') ++p;
+        if (!*p) break;
+
+        const char *row_start = p;
+        const char *row_end = p;
+        const char *last_space_end = NULL;
+        int width = 0;
+        while (*p && *p != '\n' && *p != '\r') {
+            const char *next = p;
+            int adv = measure_utf8_cp_advance(gc, p, &next, font_px);
+            if (row_end > row_start && width + adv > LYRIC_MAX_TEXT_W) {
+                break;
+            }
+            width += adv;
+            if (*p == ' ') {
+                last_space_end = next;
+            }
+            p = next;
+            row_end = p;
+        }
+        if (*p && *p != '\n' && *p != '\r' && last_space_end && last_space_end < row_end) {
+            row_end = last_space_end;
+            p = last_space_end;
+        }
+        while (row_end > row_start &&
+               (row_end[-1] == ' ' || row_end[-1] == '\t')) {
+            --row_end;
+        }
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p == '\r' && p[1] == '\n') {
+            p += 2;
+        } else if (*p == '\n' || *p == '\r') {
+            ++p;
+        }
+        if (row_end > row_start) {
+            rows[count].start = row_start;
+            rows[count].end = row_end;
+            ++count;
+        } else if (!*p) {
+            break;
+        } else {
+            const char *next = p;
+            if ((unsigned char)*p <= 0x7Eu) ++next; else music_utf8_next(&next);
+            p = next;
+        }
+    }
+    return count;
+}
+
+/* --- Native ESP32 Network Bridge --- */
+
+#ifdef RAYLIB_LITE_GAME_NATIVE
+static uint64_t monotonic_ms(void)
+{
+    return (uint64_t)(esp_timer_get_time() / 1000LL);
+}
+
+static void on_net_state_cb(void *ctx)
+{
+    host_state_t *st = ctx;
+    if (st) {
+        atomic_store(&st->state_dirty, true);
+    }
+}
+
+static void on_net_asset_cb(music_asset_kind_t kind, const void *data, size_t size, void *ctx)
+{
+    host_state_t *st = ctx;
+    if (!st || !st->lock) return;
+
+    if (kind == MUSIC_ASSET_GLYPHS) {
+        if (!data || size == 0) return;
+        uint8_t *copy = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!copy) return;
+        memcpy(copy, data, size);
+        if (xSemaphoreTake(st->lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+            free(st->pending_glyph_pack);
+            st->pending_glyph_pack = copy;
+            st->pending_glyph_size = size;
+            st->pending_glyph_ready = true;
+            xSemaphoreGive(st->lock);
+        } else {
+            free(copy);
+        }
+        return;
+    }
+
+    /* Never clear an already displayed cover on an empty/failed update;
+     * keep the previous cover until a new decoded cover is ready. */
+    if (!data || size == 0) {
+        return;
+    }
+    music_rgb565_tex_t decoded = {0};
+    if (music_jpeg_decode_rgb565((const uint8_t *)data, size, &decoded) != ESP_OK) {
+        return;
+    }
+
+    if (xSemaphoreTake(st->lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+        if (st->pending_cover_ready) music_rgb565_free(&st->pending_cover);
+        st->pending_cover = decoded;
+        st->pending_cover_ready = true;
+        xSemaphoreGive(st->lock);
+    } else {
+        music_rgb565_free(&decoded);
+    }
+}
+
+static void start_native_network(host_state_t *st)
+{
+    esp_err_t nvs_err = nvs_flash_init();
+    if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES || nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        (void)nvs_flash_erase();
+        nvs_err = nvs_flash_init();
+    }
+    if (nvs_err != ESP_OK) {
+        ESP_LOGW(TAG, "nvs_flash_init failed: %s", esp_err_to_name(nvs_err));
+    }
+    uint16_t auto_lock_s = 0;
+    nvs_handle_t app_nvs = 0;
+    if (nvs_open(NVS_NAMESPACE_LOCAL, NVS_READONLY, &app_nvs) == ESP_OK) {
+        (void)nvs_get_u16(app_nvs, "auto_lock_s", &auto_lock_s);
+        nvs_close(app_nvs);
+    }
+    app_game_set_auto_lock_seconds(st->game, auto_lock_s);
+    st->auto_lock_saved = app_game_get_auto_lock_seconds(st->game);
+
+    char shared_ssid[33] = {0};
+    char shared_pass[65] = {0};
+    if (mosaico_shared_get("wifi_ssid", shared_ssid, sizeof(shared_ssid)) == ESP_OK &&
+        shared_ssid[0]) {
+        (void)mosaico_shared_get("wifi_password", shared_pass, sizeof(shared_pass));
+        ESP_LOGI(TAG, "Reusing saved Vibe Mode Wi-Fi credentials");
+    }
+
+    const music_net_config_t net_cfg = {
+        .wifi_ssid = shared_ssid,
+        .wifi_password = shared_pass,
+        .static_host = "",
+        .port = 19780,
+        .enable_mdns = true,
+        .asset_cb = on_net_asset_cb,
+        .asset_ctx = st,
+        .state_cb = on_net_state_cb,
+        .state_ctx = st,
+    };
+    if (music_net_create(&net_cfg, &st->net) == ESP_OK) {
+        (void)music_net_start(st->net);
+    }
+    mbedtls_platform_zeroize(shared_ssid, sizeof(shared_ssid));
+    mbedtls_platform_zeroize(shared_pass, sizeof(shared_pass));
+}
+#endif
+
+static void swap_cover_texture(host_state_t *st, music_rgb565_tex_t *next)
+{
+    if (st->has_cover_tex) {
+        raylib_lite_renderer_unload_texture(st->cover_tex);
+        st->has_cover_tex = false;
+    }
+    music_rgb565_free(&st->cover_buf);
+    st->cover_buf = *next;
+    memset(next, 0, sizeof(*next));
+    if (st->cover_buf.pixels && st->cover_buf.width > 0 && st->cover_buf.height > 0) {
+        st->cover_tex = raylib_lite_renderer_register_rgb565(
+            st->cover_buf.pixels, st->cover_buf.width, st->cover_buf.height);
+        st->has_cover_tex = (st->cover_tex.id != 0u);
+    }
+}
+
+static void draw_rtex(raylib_lite_renderer_texture_t tex,
+                      float dx,
+                      float dy,
+                      float dw,
+                      float dh,
+                      Color tint)
+{
+    raylib_lite_renderer_draw_texture_pro(
+        tex,
+        (raylib_lite_renderer_rect_t){0.0f, 0.0f, (float)tex.width, (float)tex.height},
+        (raylib_lite_renderer_rect_t){dx, dy, dw, dh},
+        (raylib_lite_renderer_vec2_t){0.0f, 0.0f},
+        0.0f,
+        (raylib_lite_renderer_color_t){tint.r, tint.g, tint.b, tint.a});
+}
+
+/* --- Page 0: Pixel Control Deck (Settings, ZERO Rounded Corners) --- */
+
+static void render_settings_page(const app_game_snapshot_t *snap,
+                                 const music_snapshot_t *m,
+                                 int oy)
+{
+    if (oy <= -GAME_HEIGHT || oy >= GAME_HEIGHT) return;
+
+    const bool pdown = snap->pointer_down && snap->target_page == APP_PAGE_SETTINGS;
+    const int px = snap->pointer_x;
+    const int py = snap->pointer_y;
+
+    /* Header strip inside R60 safe top */
+    draw_px_panel(76, oy + 18, 328, 38, PX_SURFACE, PX_BORDER, 4);
+    DrawRectangle(90, oy + 32, 10, 10, snap->connected ? PX_MINT : PX_AMBER);
+    char host_buf[32];
+    if (snap->connected) {
+        snprintf(host_buf, sizeof(host_buf), "%.14s", m->host_label[0] ? m->host_label : "MAC CORE");
+    } else {
+        snprintf(host_buf, sizeof(host_buf), "CONNECTING");
+    }
+    draw_silk_str(host_buf, 110, oy + 31, 2, PX_WHITE, false);
+
+    char fps_buf[16];
+    snprintf(fps_buf, sizeof(fps_buf), "%dFPS", GetFPS());
+    int fw = measure_silk_str(fps_buf, 2);
+    DrawRectangle(394 - fw - 10, oy + 26, fw + 8, 22, PX_BG);
+    DrawRectangleLines(394 - fw - 10, oy + 26, fw + 8, 22, PX_BORDER);
+    draw_silk_str(fps_buf, 394 - fw - 6, oy + 32, 2, PX_MINT, false);
+
+    /* Card 1: TRANSPORT Deck */
+    draw_px_panel(34, oy + 64, 412, 88, PX_SURFACE, PX_BORDER, 4);
+    draw_silk_str("TRANSPORT", 50, oy + 70, 2, PX_MUTED, false);
+
+    bool p_prev = pdown && point_in_rect(px, py, 50, 84, 98, 54);
+    bool p_pp   = pdown && point_in_rect(px, py, 166, 84, 148, 54);
+    bool p_next = pdown && point_in_rect(px, py, 332, 84, 98, 54);
+
+    draw_px_button(50, oy + 84, 98, 54, PX_SURFACE_ALT, PX_BORDER, p_prev);
+    draw_px_prev(99 + (p_prev ? 2 : 0), oy + 111 + (p_prev ? 2 : 0), 4, PX_WHITE);
+
+    draw_px_button(166, oy + 84, 148, 54, PX_ACCENT, PX_WHITE, p_pp);
+    if (snap->playing) {
+        draw_px_pause(240 + (p_pp ? 2 : 0), oy + 111 + (p_pp ? 2 : 0), 4, PX_WHITE);
+    } else {
+        draw_px_play(242 + (p_pp ? 2 : 0), oy + 111 + (p_pp ? 2 : 0), 4, PX_WHITE);
+    }
+
+    draw_px_button(332, oy + 84, 98, 54, PX_SURFACE_ALT, PX_BORDER, p_next);
+    draw_px_next(381 + (p_next ? 2 : 0), oy + 111 + (p_next ? 2 : 0), 4, PX_WHITE);
+
+    /* Card 2: Segmented Pixel LED Volume Meter */
+    draw_px_panel(34, oy + 160, 412, 86, PX_SURFACE, PX_BORDER, 4);
+    draw_px_speaker(50, oy + 172, 2, PX_SEC);
+    draw_silk_str("VOLUME", 76, oy + 174, 2, PX_MUTED, false);
+
+    int vol = (snap->volume_percent >= 0) ? (int)snap->volume_percent : 0;
+    char vbuf[16];
+    snprintf(vbuf, sizeof(vbuf), snap->volume_percent >= 0 ? "%02d%%" : "--%%", vol);
+    int vw = measure_silk_str(vbuf, 3);
+    draw_silk_str(vbuf, 430 - vw, oy + 168, 3, PX_WHITE, false);
+
+    DrawRectangle(50, oy + 194, 380, 36, PX_BG);
+    DrawRectangleLines(50, oy + 194, 380, 36, snap->vol_dragging ? PX_ACCENT : PX_BORDER);
+
+    const int segs = 20;
+    const int lit = (vol * segs + 49) / 100;
+    for (int i = 0; i < segs; ++i) {
+        int sx = 58 + i * 18;
+        Color sc = (Color){32, 32, 52, 255};
+        if (i < lit) {
+            if (i >= 16) sc = PX_AMBER;
+            else if (i >= 11) sc = PX_ACCENT;
+            else sc = PX_MINT;
+        }
+        DrawRectangle(sx, oy + 201, 14, 22, sc);
+    }
+    if (snap->vol_dragging) {
+        int cx = 56 + (368 * vol) / 100;
+        DrawRectangle(cx - 2, oy + 190, 4, 44, PX_WHITE);
+    }
+
+    /* Card 3: Source selector (Auto / NetEase / Bodian Music) */
+    draw_px_panel(34, oy + 254, 412, 64, PX_SURFACE, PX_BORDER, 4);
+    draw_silk_str("SOURCE", 50, oy + 261, 2, PX_MUTED, false);
+
+    int src_sel = 0;
+    if (m->source_mode[0] && strcmp(m->source_mode, "netease") == 0) src_sel = 1;
+    else if (m->source_mode[0] && strcmp(m->source_mode, "bodian") == 0) src_sel = 2;
+
+    const int sx[3] = {50, 179, 308};
+    const int sw[3] = {122, 122, 122};
+    const char *slabels[3] = {"AUTO", "NETEASE", "BODIAN"};
+    for (int i = 0; i < 3; ++i) {
+        bool pressed = pdown && point_in_rect(px, py, sx[i], 274, sw[i], 36);
+        bool active = (src_sel == i);
+        draw_px_button(sx[i], oy + 274, sw[i], 36,
+                       active ? PX_ACCENT : PX_SURFACE_ALT,
+                       active ? PX_WHITE : PX_BORDER, pressed);
+        int tw = measure_silk_str(slabels[i], 2);
+        draw_silk_str(slabels[i], sx[i] + (sw[i] - tw) / 2 + (pressed ? 2 : 0),
+                      oy + 286 + (pressed ? 2 : 0), 2,
+                      active ? PX_WHITE : PX_MUTED, false);
+    }
+
+    /* Card 4: Auto-lock timeout + reconnect */
+    draw_px_panel(34, oy + 326, 412, 90, PX_SURFACE, PX_BORDER, 4);
+    bool p_lock = pdown && point_in_rect(px, py, 50, 332, 380, 36);
+    bool p_sync = pdown && point_in_rect(px, py, 50, 374, 380, 36);
+
+    draw_px_button(50, oy + 332, 380, 36, PX_SURFACE_ALT, PX_BORDER, p_lock);
+    char lbuf[32];
+    const uint16_t auto_s = snap->auto_lock_seconds;
+    if (auto_s == 10u) snprintf(lbuf, sizeof(lbuf), "AUTO LOCK: 10S");
+    else if (auto_s == 30u) snprintf(lbuf, sizeof(lbuf), "AUTO LOCK: 30S");
+    else if (auto_s == 60u) snprintf(lbuf, sizeof(lbuf), "AUTO LOCK: 1MIN");
+    else snprintf(lbuf, sizeof(lbuf), "AUTO LOCK: OFF");
+    int lw = measure_silk_str(lbuf, 2);
+    draw_silk_str(lbuf, 50 + (380 - lw) / 2 + (p_lock ? 2 : 0),
+                  oy + 343 + (p_lock ? 2 : 0), 2,
+                  auto_s > 0u ? PX_AMBER : PX_WHITE, false);
+
+    draw_px_button(50, oy + 374, 380, 36, PX_SURFACE_ALT, PX_BORDER, p_sync);
+    int ryw = measure_silk_str("RECONNECT", 2);
+    draw_silk_str("RECONNECT", 50 + (380 - ryw) / 2 + (p_sync ? 2 : 0),
+                  oy + 385 + (p_sync ? 2 : 0), 2, PX_MINT, false);
+
+    const char *cue = "SWIPE UP : COVER";
+    int cw = measure_silk_str(cue, 2);
+    draw_silk_str(cue, 240 - cw / 2, oy + 430, 2, PX_MUTED, false);
+}
+
+/* --- Page 1: Immersive Full-Bleed Cover + Pixel HUD Overlay --- */
+
+static void render_disconnected_page(const host_state_t *st, int oy)
+{
+    if (oy <= -GAME_HEIGHT || oy >= GAME_HEIGHT) return;
+
+    DrawRectangle(0, oy, GAME_WIDTH, GAME_HEIGHT, PX_BG);
+    DrawRectangleGradientV(0, oy, GAME_WIDTH, GAME_HEIGHT,
+                           (Color){13, 12, 26, 255},
+                           (Color){9, 9, 16, 255});
+
+    /* Brand header */
+    const char *brand = "MOSAICO DECK";
+    int bw = measure_silk_str(brand, 3);
+    draw_silk_str(brand, 240 - bw / 2, oy + 24, 3, PX_WHITE, true);
+    DrawRectangle(198, oy + 56, 84, 3, PX_ACCENT);
+
+    /* QR panel: 31x31 modules + 4-module quiet zone, 7px modules. */
+    const int module = 7;
+    const int quiet = 4 * module;
+    const int qr_px = MOSAICO_CONNECT_QR_DIM * module;
+    const int panel = qr_px + quiet * 2;
+    const int panel_x = (GAME_WIDTH - panel) / 2;
+    const int panel_y = 72;
+    draw_px_panel(panel_x, oy + panel_y, panel, panel,
+                  (Color){248, 250, 252, 255}, (Color){248, 250, 252, 255}, 4);
+
+    const int qr_x = panel_x + quiet;
+    const int qr_y = oy + panel_y + quiet;
+    for (int row = 0; row < MOSAICO_CONNECT_QR_DIM; ++row) {
+        const char *bits = k_mosaico_connect_qr[row];
+        int run_start = -1;
+        for (int col = 0; col <= MOSAICO_CONNECT_QR_DIM; ++col) {
+            bool dark = (col < MOSAICO_CONNECT_QR_DIM && bits[col] == '1');
+            if (dark && run_start < 0) {
+                run_start = col;
+            } else if (!dark && run_start >= 0) {
+                DrawRectangle(qr_x + run_start * module,
+                              qr_y + row * module,
+                              (col - run_start) * module, module,
+                              (Color){9, 9, 16, 255});
+                run_start = -1;
+            }
+        }
+    }
+
+    /* Chinese prompt (embedded MGPK fallback glyph pack; no host required). */
+    draw_utf8_line(st->glyphs, "未连接，请启动桌面端",
+                   40, oy + 362, 28, 400, PX_WHITE, true, true);
+
+    /* Repository URL hint for manual access. */
+    const char *repo = "github.com/tiiime/MosaicoDeck";
+    int rw = measure_silk_str(repo, 2);
+    draw_silk_str(repo, 240 - rw / 2, oy + 420, 2, PX_MUTED, false);
+}
+
+static void render_cover_page(const host_state_t *st,
+                              const app_game_snapshot_t *snap,
+                              const music_snapshot_t *m,
+                              int oy)
+{
+    if (oy <= -GAME_HEIGHT || oy >= GAME_HEIGHT) return;
+
+    if (!snap->connected) {
+        render_disconnected_page(st, oy);
+        return;
+    }
+
+    const int dx = (int)snap->cover_drag_x;
+    const float hud_a = st->has_cover_tex ? snap->cover_hud_alpha : 1.0f;
+
+    if (st->has_cover_tex) {
+        draw_rtex(st->cover_tex, (float)dx, (float)oy, 480.0f, 480.0f, PX_WHITE);
+        if (hud_a > 0.02f) {
+            /* Deep smooth bottom scrim fades out cleanly with HUD */
+            DrawRectangleGradientV(0, oy + 236, 480, 244,
+                                   (Color){9, 9, 16, 0},
+                                   (Color){9, 9, 16, (uint8_t)(245.0f * hud_a)});
+        }
+    } else {
+        /* Crisp pixel standby frame */
+        draw_px_panel(168 + dx, oy + 128, 144, 144, PX_SURFACE, PX_BORDER, 6);
+        draw_px_play(242 + dx, oy + 200, 6, PX_ACCENT);
+    }
+
+    if (hud_a > 0.02f) {
+        /* Minimal 3-block pixel swipe indicator at top center (R60 safe) */
+        DrawRectangle(216, oy + 12, 48, 4, (Color){248, 250, 252, (uint8_t)(120.0f * hud_a)});
+
+        /* Title & Artist with crisp 2px hard black pixel shadow */
+        const char *title_str = "WAITING FOR MUSIC";
+        const char *artist_str = m->status_text[0] ? m->status_text : "CONNECT MAC CORE";
+        if (snap->connected) {
+            if (snap->has_track) {
+                title_str = m->title_utf8[0] ? m->title_utf8 : (m->title[0] ? m->title : "NOW PLAYING");
+                artist_str = m->artist_utf8[0] ? m->artist_utf8 : (m->artist[0] ? m->artist : m->source_name);
+            } else {
+                title_str = "NO TRACK PLAYING";
+                artist_str = "START MUSIC ON MAC";
+            }
+        }
+
+        draw_utf8_line(st->glyphs, title_str, 40 + dx / 3, oy + 334, 28, 400,
+                       color_mul_alpha(PX_WHITE, hud_a), false, true);
+        draw_utf8_line(st->glyphs, artist_str, 40 + dx / 3, oy + 370, 18, 400,
+                       color_mul_alpha(PX_SEC, hud_a), false, true);
+
+        /* Retro Segmented Pixel LED Progress Bar (30 crisp blocks, ZERO rounded corners!) */
+        const int bar_x = 58;
+        const int bar_y = oy + 406;
+        const int bar_w = 364;
+        const int bar_h = 12;
+        DrawRectangle(bar_x + 2, bar_y + 2, bar_w, bar_h, color_mul_alpha(PX_SHADOW, hud_a));
+        DrawRectangle(bar_x, bar_y, bar_w, bar_h, (Color){12, 12, 22, (uint8_t)(220.0f * hud_a)});
+        DrawRectangleLines(bar_x, bar_y, bar_w, bar_h,
+                           (Color){82, 88, 118, (uint8_t)(220.0f * hud_a)});
+
+        const int total_blocks = 30;
+        int filled_blocks = 0;
+        if (snap->has_track && snap->duration_ms > 0u) {
+            filled_blocks = (int)(((uint64_t)snap->elapsed_ms * (uint64_t)total_blocks) /
+                                  snap->duration_ms);
+            if (filled_blocks > total_blocks) filled_blocks = total_blocks;
+        }
+        for (int i = 0; i < total_blocks; ++i) {
+            int bx = bar_x + 4 + i * 12;
+            Color bc = (i < filled_blocks)
+                           ? ((i == filled_blocks - 1 && snap->playing) ? PX_WHITE : PX_ACCENT)
+                           : (Color){44, 46, 68, 175};
+            DrawRectangle(bx, bar_y + 3, 9, 6, color_mul_alpha(bc, hud_a));
+        }
+
+        /* Pixel timers + live 3-bar mini EQ next to elapsed time */
+        char tl[12], tr[12];
+        format_mmss(snap->elapsed_ms / 1000u, tl, sizeof(tl));
+        format_mmss(snap->duration_ms / 1000u, tr, sizeof(tr));
+        draw_silk_str(tl, 60, oy + 428, 2, color_mul_alpha(PX_WHITE, hud_a), true);
+
+        if (snap->playing) {
+            int eq_x = 60 + measure_silk_str(tl, 2) + 12;
+            Color eqc = color_mul_alpha(PX_MINT, hud_a);
+            for (int b = 0; b < 3; ++b) {
+                int bh = 2 + (int)(snap->eq_bars[b * 5 + 3] * 10.0f);
+                if (bh > 12) bh = 12;
+                bh = (bh / 2) * 2;
+                DrawRectangle(eq_x + b * 6, oy + 438 - bh, 4, bh, eqc);
+            }
+        }
+
+        int trw = measure_silk_str(tr, 2);
+        draw_silk_str(tr, 420 - trw, oy + 428, 2, color_mul_alpha(PX_SEC, hud_a), true);
+
+        /* Bottom pixel swipe indicator */
+        DrawRectangle(216, oy + 462, 48, 4, (Color){248, 250, 252, (uint8_t)(120.0f * hud_a)});
+    }
+
+    /* Hold-to-Lock / Hold-to-Unlock Pixel Charge Indicator */
+    if (snap->lock_hold_progress > 0.01f) {
+        const Color accent = snap->cover_locked ? PX_MINT : PX_AMBER;
+        const int bx = 148, by = oy + 204, bw = 184, bh = 64;
+        draw_px_panel(bx, by, bw, bh, (Color){14, 14, 26, 238}, accent, 4);
+        const char *lbl = snap->cover_locked ? "UNLOCKING" : "LOCKING";
+        int lw = measure_silk_str(lbl, 2);
+        draw_silk_str(lbl, 240 - lw / 2, by + 12, 2, accent, false);
+
+        DrawRectangle(bx + 16, by + 34, 152, 16, PX_BG);
+        DrawRectangleLines(bx + 16, by + 34, 152, 16, PX_BORDER);
+        int lit = (int)(snap->lock_hold_progress * 12.0f + 0.5f);
+        if (lit > 12) lit = 12;
+        for (int i = 0; i < 12; ++i) {
+            DrawRectangle(bx + 20 + i * 12, by + 38, 9, 8,
+                          (i < lit) ? accent : (Color){34, 34, 54, 255});
+        }
+    }
+
+    /* Sharp Expanding Square Pixel Ripple on Tap */
+    if (snap->ripple_alpha > 0.04f) {
+        int r = ((int)snap->ripple_radius / 2) * 2;
+        Color rc = {255, 107, 74, (uint8_t)(snap->ripple_alpha * 220.0f)};
+        int rx = snap->ripple_x - r;
+        int ry = oy + snap->ripple_y - r;
+        int rw = r * 2;
+        DrawRectangle(rx, ry, rw, 2, rc);
+        DrawRectangle(rx, ry + rw - 2, rw, 2, rc);
+        DrawRectangle(rx, ry, 2, rw, rc);
+        DrawRectangle(rx + rw - 2, ry, 2, rw, rc);
+    }
+
+}
+
+static void render_toast_overlay(const app_game_snapshot_t *snap)
+{
+    /* Crisp Rectangular Pixel Toast (ZERO Circles/Roundness!) */
+    if (snap->toast_kind != APP_TOAST_NONE && snap->toast_alpha > 0.04f) {
+        uint8_t ba = (uint8_t)(snap->toast_alpha * 235.0f);
+        uint8_t fa = (uint8_t)(snap->toast_alpha * 255.0f);
+        bool is_lock_toast = (snap->toast_kind == APP_TOAST_LOCK ||
+                              snap->toast_kind == APP_TOAST_UNLOCK);
+        int tw = is_lock_toast ? 176 : 88;
+        int th = is_lock_toast ? 114 : 88;
+        int tx = 240 - tw / 2;
+        int ty = 220 - th / 2;
+        Color border = (snap->toast_kind == APP_TOAST_LOCK)
+                           ? (Color){251, 191, 36, fa}
+                           : ((snap->toast_kind == APP_TOAST_UNLOCK)
+                                  ? (Color){34, 197, 94, fa}
+                                  : (Color){255, 107, 74, fa});
+        Color bg = {14, 14, 26, ba};
+
+        DrawRectangle(tx + 4, ty + 4, tw, th, (Color){0, 0, 0, (uint8_t)(ba * 3u / 4u)});
+        DrawRectangle(tx, ty, tw, th, bg);
+        DrawRectangle(tx, ty, tw, 2, border);
+        DrawRectangle(tx, ty + th - 2, tw, 2, border);
+        DrawRectangle(tx, ty, 2, th, border);
+        DrawRectangle(tx + tw - 2, ty, 2, th, border);
+
+        Color ic = {248, 250, 252, fa};
+        switch (snap->toast_kind) {
+        case APP_TOAST_PLAY:
+            draw_px_play(242, 220, 5, ic);
+            break;
+        case APP_TOAST_PAUSE:
+            draw_px_pause(240, 220, 5, ic);
+            break;
+        case APP_TOAST_NEXT:
+            draw_px_next(240, 220, 5, ic);
+            break;
+        case APP_TOAST_PREV:
+            draw_px_prev(240, 220, 5, ic);
+            break;
+        case APP_TOAST_LOCK: {
+            draw_px_lock(240, ty + 36, 4, border, bg, false);
+            int lw = measure_silk_str("LOCKED", 2);
+            draw_silk_str("LOCKED", 240 - lw / 2, ty + 68, 2, border, false);
+            int hw = measure_silk_str("HOLD TO UNLOCK", 2);
+            draw_silk_str("HOLD TO UNLOCK", 240 - hw / 2, ty + 88, 2,
+                          (Color){148, 163, 184, fa}, false);
+            break;
+        }
+        case APP_TOAST_UNLOCK: {
+            draw_px_lock(240, ty + 40, 4, border, bg, true);
+            int lw = measure_silk_str("UNLOCKED", 2);
+            draw_silk_str("UNLOCKED", 240 - lw / 2, ty + 76, 2, border, false);
+            break;
+        }
+        default:
+            break;
+        }
+    }
+}
+
+/* --- Page 2: Sharp Pixel Dual-Tab Lyrics | Playlist Drawer --- */
+
+static void render_drawer_page(const host_state_t *st,
+                               const app_game_snapshot_t *snap,
+                               const music_snapshot_t *m,
+                               int oy)
+{
+    if (oy <= -GAME_HEIGHT || oy >= GAME_HEIGHT) return;
+
+    const bool pdown = snap->pointer_down && snap->target_page == APP_PAGE_DRAWER;
+    const int px = snap->pointer_x;
+    const int py = snap->pointer_y;
+    const float hud_a = snap->drawer_hud_alpha;
+    const bool show_queue = !m->hide_queue && snap->on_queue_tab;
+
+    if (st->has_cover_tex) {
+        /* Keep the album cover clearly visible behind the drawer/lyrics. */
+        draw_rtex(st->cover_tex, 0.0f, (float)oy, 480.0f, 480.0f, PX_WHITE);
+        DrawRectangle(0, oy, 480, 480, (Color){9, 9, 16, 140});
+    } else {
+        DrawRectangle(0, oy, 480, 480, (Color){9, 9, 16, 240});
+    }
+
+    /* Sharp 2px-Bordered Segmented Tab Bar (auto-fades with HUD) */
+    if (hud_a > 0.02f) {
+        draw_px_panel(76, oy + 18, 328, 42,
+                      color_mul_alpha(PX_SURFACE, hud_a),
+                      color_mul_alpha(PX_BORDER, hud_a), 4);
+        if (m->hide_queue) {
+            DrawRectangle(80, oy + 22, 320, 34, color_mul_alpha(PX_ACCENT, hud_a));
+            DrawRectangle(80, oy + 22, 320, 2, (Color){255, 255, 255, (uint8_t)(70 * hud_a)});
+            int lw = measure_silk_str("LYRICS", 2);
+            draw_silk_str("LYRICS", 240 - lw / 2, oy + 34, 2,
+                          color_mul_alpha(PX_WHITE, hud_a), false);
+        } else {
+            if (!show_queue) {
+                DrawRectangle(80, oy + 22, 160, 34, color_mul_alpha(PX_ACCENT, hud_a));
+                DrawRectangle(80, oy + 22, 160, 2, (Color){255, 255, 255, (uint8_t)(70 * hud_a)});
+            } else {
+                DrawRectangle(240, oy + 22, 160, 34, color_mul_alpha(PX_ACCENT, hud_a));
+                DrawRectangle(240, oy + 22, 160, 2, (Color){255, 255, 255, (uint8_t)(70 * hud_a)});
+            }
+            DrawRectangle(239, oy + 20, 2, 38, color_mul_alpha(PX_BORDER, hud_a));
+
+            int lw = measure_silk_str("LYRICS", 2);
+            draw_silk_str("LYRICS", 160 - lw / 2, oy + 34, 2,
+                          color_mul_alpha(show_queue ? PX_MUTED : PX_WHITE, hud_a), false);
+
+            char qtab[24];
+            if (snap->connected && m->queue_total > 0u) {
+                snprintf(qtab, sizeof(qtab), "QUEUE %u", (unsigned)m->queue_total);
+            } else {
+                snprintf(qtab, sizeof(qtab), "QUEUE");
+            }
+            int qw = measure_silk_str(qtab, 2);
+            draw_silk_str(qtab, 320 - qw / 2, oy + 34, 2,
+                          color_mul_alpha(show_queue ? PX_WHITE : PX_MUTED, hud_a), false);
+        }
+    }
+
+    /* Dynamic content area: expands to full screen as the HUD fades out. */
+    const int top_rel = (int)lroundf(16.0f + 60.0f * hud_a);
+    const int lyrics_bottom_rel = (int)lroundf(464.0f - 64.0f * hud_a);
+    const int queue_bottom_rel = (int)lroundf(464.0f - 80.0f * hud_a);
+    const int bottom_rel = show_queue ? queue_bottom_rel : lyrics_bottom_rel;
+    int clip_y = oy + top_rel;
+    int clip_h = bottom_rel - top_rel;
+    if (clip_y < 0) {
+        clip_h += clip_y;
+        clip_y = 0;
+    }
+    if (clip_y + clip_h > GAME_HEIGHT) {
+        clip_h = GAME_HEIGHT - clip_y;
+    }
+    if (clip_h > 0) {
+        BeginScissorMode(16, clip_y, 448, clip_h);
+        if (!show_queue) {
+            if (!snap->connected || m->lyrics_count == 0u) {
+                const char *empty = snap->connected ? "NO SYNCED LYRICS" : "CONNECT MAC CORE";
+                int ew = measure_silk_str(empty, 2);
+                int ey = oy + (top_rel + bottom_rel) / 2;
+                draw_silk_str(empty, 240 - ew / 2, ey, 2, PX_MUTED, false);
+            } else {
+                const int total_lines = (int)m->lyrics_count;
+                int rows_per_line[MUSIC_LYRICS_MAX_LINES];
+                int top_per_line[MUSIC_LYRICS_MAX_LINES];
+                int cursor = 0;
+                for (int i = 0; i < total_lines; ++i) {
+                    const bool active = (i == (int)m->lyrics_active);
+                    const int font_px = active ? LYRIC_ACTIVE_FONT_PX : LYRIC_INACTIVE_FONT_PX;
+                    lyric_text_span_t spans[LYRIC_MAX_WRAPPED_ROWS];
+                    int rc = wrap_lyric_text(st->glyphs, m->lyrics[i].text, font_px,
+                                             spans, LYRIC_MAX_WRAPPED_ROWS);
+                    if (rc < 1) rc = 1;
+                    rows_per_line[i] = rc;
+                    top_per_line[i] = cursor;
+                    cursor += rc * LYRIC_ROW_HEIGHT + LYRIC_BLOCK_GAP;
+                }
+
+                float scroll_units = snap->lyrics_scroll_y / 54.0f;
+                if (scroll_units < 0.0f) scroll_units = 0.0f;
+                if (total_lines > 0) {
+                    const float max_units = (float)(total_lines - 1);
+                    if (scroll_units > max_units) scroll_units = max_units;
+                }
+                const int scroll_i = (int)floorf(scroll_units);
+                const float scroll_frac = scroll_units - (float)scroll_i;
+                int anchor = top_per_line[scroll_i];
+                if (scroll_i + 1 < total_lines) {
+                    anchor += (int)lroundf(
+                        (float)(top_per_line[scroll_i + 1] - anchor) * scroll_frac);
+                }
+
+                const int center_y = oy + (int)lroundf(224.0f + 16.0f * (1.0f - hud_a));
+                for (int i = 0; i < total_lines; ++i) {
+                    const int block_h = rows_per_line[i] * LYRIC_ROW_HEIGHT;
+                    const int block_y = center_y + top_per_line[i] - anchor;
+                    if (block_y > oy + bottom_rel + 24 || block_y + block_h < oy + top_rel - 20) continue;
+                    const bool active = (i == (int)m->lyrics_active);
+                    if (active) {
+                        const int bar_top = block_y - 8;
+                        const int bar_h = block_h + 14;
+                        DrawRectangle(24, bar_top, 432, bar_h, (Color){15, 15, 27, 205});
+                        DrawRectangle(24, bar_top, 4, bar_h, PX_ACCENT);
+                        DrawRectangle(452, bar_top, 4, bar_h, PX_ACCENT);
+                    }
+                    const int font_px = active ? LYRIC_ACTIVE_FONT_PX : LYRIC_INACTIVE_FONT_PX;
+                    lyric_text_span_t spans[LYRIC_MAX_WRAPPED_ROWS];
+                    const int rc = wrap_lyric_text(st->glyphs, m->lyrics[i].text,
+                                                   font_px, spans, LYRIC_MAX_WRAPPED_ROWS);
+                    for (int r = 0; r < rc; ++r) {
+                        const int ly = block_y + r * LYRIC_ROW_HEIGHT;
+                        draw_utf8_range(st->glyphs, spans[r].start, spans[r].end,
+                                        34, ly, font_px, LYRIC_MAX_TEXT_W,
+                                        active ? PX_WHITE : PX_SEC, true, true);
+                    }
+                }
+            }
+        } else {
+            if (!snap->connected || m->queue_count == 0u) {
+                const char *empty = snap->connected ? "QUEUE EMPTY" : "CONNECT MAC CORE";
+                int ew = measure_silk_str(empty, 2);
+                int ey = oy + (top_rel + bottom_rel) / 2;
+                draw_silk_str(empty, 240 - ew / 2, ey, 2, PX_MUTED, false);
+            } else {
+                const int row_start = top_rel + 4;
+                for (int i = 0; i < (int)m->queue_count; ++i) {
+                    int ry = oy + row_start + (int)((float)i * 70.0f - snap->queue_scroll_y);
+                    if (ry + 62 < oy + top_rel || ry > oy + bottom_rel + 12) continue;
+                    const music_queue_item_t *it = &m->queue[i];
+                    bool active = ((int32_t)it->index == (int32_t)m->queue_index);
+
+                    draw_px_panel(24, ry, 432, 62,
+                                  active ? PX_SURFACE_HI : color_mul_alpha(PX_SURFACE, 0.88f + 0.12f * hud_a),
+                                  active ? PX_ACCENT : PX_BORDER, 2);
+                    if (active) {
+                        DrawRectangle(24, ry, 6, 62, PX_ACCENT);
+                        draw_px_play(48, ry + 31, 2, PX_ACCENT);
+                    } else {
+                        char nbuf[12];
+                        snprintf(nbuf, sizeof(nbuf), "%02u", (unsigned)(it->index + 1u));
+                        int nw = measure_silk_str(nbuf, 2);
+                        draw_silk_str(nbuf, 48 - nw / 2, ry + 26, 2, PX_MUTED, false);
+                    }
+                    draw_utf8_line(st->glyphs, it->title[0] ? it->title : "UNTITLED",
+                                   70, ry + 7, 22, 306, PX_WHITE, false, false);
+                    draw_utf8_line(st->glyphs, it->artist,
+                                   70, ry + 36, 18, 306, PX_MUTED, false, false);
+                    if (it->duration_s > 0u) {
+                        char dbuf[12];
+                        format_mmss(it->duration_s, dbuf, sizeof(dbuf));
+                        int dw = measure_silk_str(dbuf, 2);
+                        draw_silk_str(dbuf, 444 - dw, ry + 26, 2,
+                                      active ? PX_WHITE : PX_MUTED, false);
+                    }
+                }
+            }
+        }
+        EndScissorMode();
+    }
+
+    /* Sharp Pixel Footer (auto-fades with HUD) */
+    if (hud_a > 0.02f) {
+        if (!show_queue) {
+            bool p_pp = pdown && point_in_rect(px, py, 82, 414, 118, 42);
+            draw_px_button(82, oy + 414, 118, 42,
+                           color_mul_alpha(PX_ACCENT, hud_a),
+                           color_mul_alpha(PX_WHITE, hud_a), p_pp);
+            Color fg = color_mul_alpha(PX_WHITE, hud_a);
+            if (snap->playing) {
+                draw_px_pause(141 + (p_pp ? 2 : 0), oy + 435 + (p_pp ? 2 : 0), 3, fg);
+            } else {
+                draw_px_play(143 + (p_pp ? 2 : 0), oy + 435 + (p_pp ? 2 : 0), 3, fg);
+            }
+            char tl[12], tr[12], tb[28];
+            format_mmss(snap->elapsed_ms / 1000u, tl, sizeof(tl));
+            format_mmss(snap->duration_ms / 1000u, tr, sizeof(tr));
+            snprintf(tb, sizeof(tb), "%s/%s", tl, tr);
+            draw_silk_str(tb, 220, oy + 427, 3, fg, true);
+        } else {
+            bool p_prev = pdown && point_in_rect(px, py, 32, 390, 172, 78);
+            bool p_next = pdown && point_in_rect(px, py, 276, 390, 172, 78);
+            Color fg = color_mul_alpha(PX_WHITE, hud_a);
+
+            draw_px_button(42, oy + 396, 152, 58,
+                           color_mul_alpha(PX_SURFACE_ALT, hud_a),
+                           color_mul_alpha(PX_BORDER, hud_a), p_prev);
+            int pw = measure_silk_str("< PREV", 3);
+            draw_silk_str("< PREV", 42 + (152 - pw) / 2 + (p_prev ? 2 : 0),
+                          oy + 418 + (p_prev ? 2 : 0), 3, fg, false);
+
+            char top_buf[16], bot_buf[16];
+            if (snap->connected && m->queue_total > 0u && m->queue_count > 0u) {
+                snprintf(top_buf, sizeof(top_buf), "%u-%u",
+                         (unsigned)(m->queue_offset + 1u),
+                         (unsigned)(m->queue_offset + m->queue_count));
+                snprintf(bot_buf, sizeof(bot_buf), "/%u", (unsigned)m->queue_total);
+            } else {
+                snprintf(top_buf, sizeof(top_buf), "0-0");
+                snprintf(bot_buf, sizeof(bot_buf), "/0");
+            }
+            int tbw = measure_silk_str(top_buf, 2);
+            int bbw = measure_silk_str(bot_buf, 2);
+            draw_silk_str(top_buf, 240 - tbw / 2, oy + 409, 2, fg, true);
+            draw_silk_str(bot_buf, 240 - bbw / 2, oy + 429, 2,
+                          color_mul_alpha(PX_MUTED, hud_a), true);
+
+            draw_px_button(286, oy + 396, 152, 58,
+                           color_mul_alpha(PX_SURFACE_ALT, hud_a),
+                           color_mul_alpha(PX_BORDER, hud_a), p_next);
+            int nw = measure_silk_str("NEXT >", 3);
+            draw_silk_str("NEXT >", 286 + (152 - nw) / 2 + (p_next ? 2 : 0),
+                          oy + 418 + (p_next ? 2 : 0), 3, fg, false);
+        }
+    }
+}
+
+/* --- Raylib Lite Game Module Lifecycle --- */
+
+static int initialize(void *value, const char *asset_root)
+{
+    (void)asset_root;
+    host_state_t *st = value;
+    memset(st, 0, sizeof(*st));
+
+    const app_game_config_t cfg = {GAME_WIDTH, GAME_HEIGHT};
+    if (app_game_create(&cfg, &st->game) != APP_GAME_OK) {
+        return -1;
+    }
+    st->glyphs = music_glyph_cache_create();
+    if (!st->glyphs) {
+        app_game_destroy(&st->game);
+        return -1;
+    }
+    /* Built-in fallback glyphs so the disconnected QR prompt works without a Mac host. */
+    (void)music_glyph_cache_ingest(st->glyphs, k_mosaico_connect_glyph_pack,
+                                   sizeof(k_mosaico_connect_glyph_pack));
+
+    InitWindow(GAME_WIDTH, GAME_HEIGHT, GAME_NAME);
+    SetTargetFPS(GAME_TICK_HZ);
+
+#ifdef RAYLIB_LITE_GAME_NATIVE
+    st->lock = xSemaphoreCreateMutex();
+    atomic_init(&st->state_dirty, false);
+    start_native_network(st);
+#else
+    app_game_load_demo_state(st->game);
+    music_rgb565_tex_t demo_cover = {0};
+    if (music_bake_demo_cover(240, 0x1A103Cu, 0xD9534Fu, &demo_cover)) {
+        swap_cover_texture(st, &demo_cover);
+    }
+#endif
+    return 0;
+}
+
+static void shutdown(void *value)
+{
+    host_state_t *st = value;
+#ifdef RAYLIB_LITE_GAME_NATIVE
+    if (st->net) {
+        music_net_stop(st->net);
+        music_net_delete(st->net);
+        st->net = NULL;
+    }
+    if (st->lock) {
+        vSemaphoreDelete(st->lock);
+        st->lock = NULL;
+    }
+#endif
+    if (st->has_cover_tex) {
+        raylib_lite_renderer_unload_texture(st->cover_tex);
+        st->has_cover_tex = false;
+    }
+    music_rgb565_free(&st->cover_buf);
+    music_rgb565_free(&st->pending_cover);
+    free(st->pending_glyph_pack);
+    st->pending_glyph_pack = NULL;
+    music_glyph_cache_destroy(st->glyphs);
+    st->glyphs = NULL;
+    app_game_destroy(&st->game);
+}
+
+static void input(void *value, const raylib_lite_game_input_v1_t *event)
+{
+    host_state_t *st = value;
+    if (!event || !st->game) return;
+    if (event->type == RAYLIB_LITE_GAME_INPUT_POINTER && event->track_id == 0) {
+        app_game_set_pointer(st->game, event->x, event->y, event->pressed);
+    } else if (event->type == RAYLIB_LITE_GAME_INPUT_CONTROL) {
+        switch (event->code) {
+        case RAYLIB_LITE_GAME_CONTROL_PAUSE: app_game_set_paused(st->game, true); break;
+        case RAYLIB_LITE_GAME_CONTROL_RESUME: app_game_set_paused(st->game, false); break;
+        case RAYLIB_LITE_GAME_CONTROL_RESET: app_game_reset(st->game); break;
+        default: break;
+        }
+    }
+}
+
+static void update(void *value)
+{
+    host_state_t *st = value;
+    if (!st->game) return;
+
+#ifdef RAYLIB_LITE_GAME_NATIVE
+    app_game_set_now_ms(st->game, monotonic_ms());
+#endif
+
+#ifdef RAYLIB_LITE_GAME_NATIVE
+    if (st->lock && xSemaphoreTake(st->lock, 0) == pdTRUE) {
+        if (st->pending_glyph_ready) {
+            (void)music_glyph_cache_ingest(st->glyphs, st->pending_glyph_pack,
+                                           st->pending_glyph_size);
+            free(st->pending_glyph_pack);
+            st->pending_glyph_pack = NULL;
+            st->pending_glyph_size = 0;
+            st->pending_glyph_ready = false;
+        }
+        if (st->pending_cover_ready) {
+            music_rgb565_tex_t c = st->pending_cover;
+            memset(&st->pending_cover, 0, sizeof(st->pending_cover));
+            st->pending_cover_ready = false;
+            xSemaphoreGive(st->lock);
+            if (c.pixels && c.width > 0 && c.height > 0) {
+                swap_cover_texture(st, &c);
+            } else {
+                music_rgb565_free(&c);
+            }
+            goto after_assets;
+        }
+        xSemaphoreGive(st->lock);
+    }
+after_assets:
+    if (st->net && (atomic_exchange(&st->state_dirty, false) ||
+                    (app_game_read(st->game).tick % 15u) == 0u)) {
+        music_net_get_snapshot(st->net, &st->net_snap);
+        app_game_set_music(st->game, &st->net_snap, monotonic_ms());
+    }
+#endif
+
+    app_game_update(st->game);
+
+#ifdef RAYLIB_LITE_GAME_NATIVE
+    uint16_t auto_s = app_game_get_auto_lock_seconds(st->game);
+    if (auto_s != st->auto_lock_saved) {
+        nvs_handle_t nvs = 0;
+        if (nvs_open(NVS_NAMESPACE_LOCAL, NVS_READWRITE, &nvs) == ESP_OK) {
+            if (nvs_set_u16(nvs, "auto_lock_s", auto_s) == ESP_OK) {
+                (void)nvs_commit(nvs);
+            }
+            nvs_close(nvs);
+        }
+        st->auto_lock_saved = auto_s;
+    }
+#endif
+
+    music_command_msg_t cmd;
+    while (app_game_pop_command(st->game, &cmd)) {
+#ifdef RAYLIB_LITE_GAME_NATIVE
+        if (st->net) {
+            (void)music_net_send_command(st->net, cmd);
+        }
+#else
+        app_game_apply_demo_command(st->game, cmd);
+#endif
+    }
+}
+
+static int render(void *value)
+{
+    host_state_t *st = value;
+    if (!st->game) return -1;
+
+    BeginDrawing();
+    if (!raylib_lite_raylib_frame_available()) {
+        EndDrawing();
+        return -1;
+    }
+
+    ClearBackground(PX_BG);
+
+    const app_game_snapshot_t snap = app_game_read(st->game);
+    const music_snapshot_t *m = app_game_music(st->game);
+    const int cam = (int)roundf(snap.cam_y);
+
+    if (!snap.connected) {
+        /* Disconnected QR gate precedes the whole UI; no page gestures until connected. */
+        render_disconnected_page(st, 0);
+        EndDrawing();
+        return 0;
+    }
+
+    render_settings_page(&snap, m, 0 - cam);
+    render_cover_page(st, &snap, m, 480 - cam);
+    render_drawer_page(st, &snap, m, 960 - cam);
+    render_toast_overlay(&snap);
+
+    EndDrawing();
+    return 0;
+}
+
+static uint32_t state_hash(const void *value)
+{
+    const app_game_snapshot_t s = app_game_read(((const host_state_t *)value)->game);
+    uint32_t h = s.tick;
+    h = h * 31u + (uint32_t)s.target_page;
+    h = h * 31u + (uint32_t)s.on_queue_tab;
+    h = h * 31u + (uint32_t)s.playing;
+    return h;
+}
+
+static int state_json(const void *value, char *output, size_t capacity)
+{
+    if (!output || !capacity) return -1;
+    const app_game_snapshot_t s = app_game_read(((const host_state_t *)value)->game);
+    int n = snprintf(output, capacity,
+                     "{\"tick\":%lu,\"page\":%d,\"playing\":%s,"
+                     "\"queue_tab\":%s,\"cam_y\":%.1f,"
+                     "\"state_hash\":\"%08lx\"}",
+                     (unsigned long)s.tick, (int)s.target_page,
+                     s.playing ? "true" : "false",
+                     s.on_queue_tab ? "true" : "false",
+                     (double)s.cam_y,
+                     (unsigned long)state_hash(value));
+    return (n < 0 || (size_t)n >= capacity) ? -1 : n;
+}
+
+static const raylib_lite_game_module_v1_t s_module = {
+    .descriptor = {
+        RAYLIB_LITE_GAME_MODULE_ABI_V1, GAME_NAME, GAME_NAME,
+        GAME_WIDTH, GAME_HEIGHT, GAME_TICK_HZ, 1
+    },
+    .state_size = sizeof(host_state_t),
+    .initialize = initialize,
+    .shutdown = shutdown,
+    .input = input,
+    .update = update,
+    .render = render,
+    .state_hash = state_hash,
+    .state_json = state_json,
+};
+
+const raylib_lite_game_module_v1_t *app_game_runtime_module(void)
+{
+    return &s_module;
+}

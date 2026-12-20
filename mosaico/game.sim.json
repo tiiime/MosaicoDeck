@@ -1,0 +1,11 @@
+{
+  "schema": "raylib-lite-game-sim/v1",
+  "sources": [
+    "main/game_entry.c",
+    "components/app_game/app_game.c",
+    "components/app_game/music_protocol.c",
+    "components/app_game/music_glyphs.c",
+    "components/app_game_runtime/music_jpeg.c",
+    "components/app_game_runtime/app_game_runtime.c"
+  ]
+}

@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "esp_err.h"
+#include "music_state.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct music_net_t *music_net_handle_t;
+
+typedef enum {
+    MUSIC_ASSET_GLYPHS = 0,
+    MUSIC_ASSET_COVER_PREVIEW,
+    MUSIC_ASSET_COVER_HD,
+} music_asset_kind_t;
+
+/**
+ * Callback invoked from the background asset task whenever a new glyph pack or
+ * JPEG cover asset is fetched (or cleared when data == NULL, size == 0).
+ */
+typedef void (*music_net_asset_cb_t)(music_asset_kind_t kind,
+                                     const void *data,
+                                     size_t size,
+                                     void *user_ctx);
+
+/**
+ * Lightweight notification invoked when connection state or track snapshot changes.
+ */
+typedef void (*music_net_state_cb_t)(void *user_ctx);
+
+typedef struct {
+    const char *wifi_ssid;
+    const char *wifi_password;
+    const char *static_host;
+    uint16_t port;
+    bool enable_mdns;
+    music_net_asset_cb_t asset_cb;
+    void *asset_ctx;
+    music_net_state_cb_t state_cb;
+    void *state_ctx;
+} music_net_config_t;
+
+esp_err_t music_net_create(const music_net_config_t *config,
+                           music_net_handle_t *ret_handle);
+
+esp_err_t music_net_start(music_net_handle_t handle);
+
+void music_net_stop(music_net_handle_t handle);
+
+void music_net_delete(music_net_handle_t handle);
+
+void music_net_get_snapshot(music_net_handle_t handle, music_snapshot_t *out);
+
+esp_err_t music_net_send_command(music_net_handle_t handle, music_command_msg_t msg);
+
+#ifdef __cplusplus
+}
+#endif

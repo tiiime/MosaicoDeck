@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>Mosaico Deck</string>
+    <key>CFBundleDisplayName</key>
+    <string>Mosaico Deck</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.mosaico.mosaicodeck</string>
+    <key>CFBundleVersion</key>
+    <string>1.1.1</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.1.1</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleExecutable</key>
+    <string>MosaicoDeck</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon.icns</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
+    <key>NSAppDataUsageDescription</key>
+    <string>Mosaico Deck reads NetEase Cloud Music and Bodian Music playback metadata, queue and artwork from their local data folders.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Mosaico Deck advertises on the local network so Mosaico devices can auto-discover and pair.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_mosaico-deck._tcp</string>
+    </array>
+</dict>
+</plist>
