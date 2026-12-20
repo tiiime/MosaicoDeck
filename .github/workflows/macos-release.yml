@@ -69,7 +69,6 @@ jobs:
           ln -s /Applications "$STAGE/Applications"
           hdiutil create -volname "MosaicoDeck ${VERSION}" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
           (cd build && shasum -a 256 "MosaicoDeck-${VERSION}.dmg" > "MosaicoDeck-${VERSION}.dmg.sha256")
-          cp "build/MosaicoDeck-${VERSION}.dmg.sha256" "${DMG}.sha256"
           ls -lh "$DMG" "${DMG}.sha256"
 
       - name: Upload workflow artifact
