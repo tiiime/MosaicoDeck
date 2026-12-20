@@ -956,6 +956,27 @@ static void populate_demo_track(struct app_game *g, int idx)
     }
 }
 
+void app_game_restore_page(app_game_handle_t handle, app_page_t page, bool on_queue_tab)
+{
+    if (!handle) return;
+    if (page != APP_PAGE_SETTINGS && page != APP_PAGE_COVER && page != APP_PAGE_DRAWER) {
+        page = APP_PAGE_COVER;
+    }
+    handle->target_page = page;
+    handle->cam_y = (float)page * 480.0f;
+    handle->cam_vy = 0.0f;
+    handle->on_queue_tab = (page == APP_PAGE_DRAWER) ? on_queue_tab : false;
+    handle->cover_hud_visible = true;
+    handle->cover_hud_timer = COVER_HUD_TIMEOUT_S;
+    handle->drawer_hud_visible = true;
+    handle->drawer_hud_timer = DRAWER_HUD_TIMEOUT_S;
+    if (page == APP_PAGE_DRAWER) {
+        wake_drawer_hud(handle);
+    } else if (page == APP_PAGE_COVER) {
+        wake_cover_hud(handle);
+    }
+}
+
 void app_game_load_demo_state(app_game_handle_t handle)
 {
     if (!handle) return;

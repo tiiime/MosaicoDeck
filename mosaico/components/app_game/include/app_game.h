@@ -123,6 +123,9 @@ const music_snapshot_t *app_game_music(const app_game_handle_t handle);
 /** Pop one UI-triggered command to send to Mac Core. Returns true if a command was popped. */
 bool app_game_pop_command(app_game_handle_t handle, music_command_msg_t *out_msg);
 
+/** Restore the last visible page/tab after a deep-sleep reboot. */
+void app_game_restore_page(app_game_handle_t handle, app_page_t page, bool on_queue_tab);
+
 /** Populate a built-in deterministic demo state (used on Host simulator). */
 void app_game_load_demo_state(app_game_handle_t handle);
 

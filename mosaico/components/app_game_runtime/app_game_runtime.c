@@ -45,12 +45,14 @@ static const char *NVS_NAMESPACE_LOCAL = "music_net";
 #define WAKE_GLYPH_MAX_BYTES 16000U
 #define WAKE_COVER_MAX_BYTES 22000U
 #define WAKE_SNAPSHOT_MAGIC 0x57414B45u
-#define WAKE_SNAPSHOT_VERSION 1u
+#define WAKE_SNAPSHOT_VERSION 2u
 
 typedef struct {
     uint32_t magic;
     uint16_t version;
-    uint16_t reserved;
+    uint8_t page;
+    uint8_t on_queue_tab;
+    uint32_t reserved;
     music_snapshot_t snap;
 } wake_snapshot_record_t;
 #endif
@@ -603,9 +605,12 @@ static void persist_wake_state(host_state_t *st)
     (void)nvs_erase_key(nvs, "wk_cover");
     (void)nvs_commit(nvs);
 
+    const app_game_snapshot_t ui = app_game_read(st->game);
     wake_snapshot_record_t rec = {
         .magic = WAKE_SNAPSHOT_MAGIC,
         .version = WAKE_SNAPSHOT_VERSION,
+        .page = (uint8_t)ui.target_page,
+        .on_queue_tab = ui.on_queue_tab ? 1u : 0u,
         .reserved = 0,
         .snap = snap,
     };
@@ -644,7 +649,8 @@ static void persist_wake_state(host_state_t *st)
              (unsigned)sizeof(rec), (unsigned)glyph_size, (unsigned)cover_size);
 }
 
-static bool restore_wake_state(host_state_t *st, music_snapshot_t *out_snap)
+static bool restore_wake_state(host_state_t *st, music_snapshot_t *out_snap,
+                               app_page_t *out_page, bool *out_queue_tab)
 {
     nvs_handle_t nvs = 0;
     if (nvs_open(NVS_NAMESPACE_LOCAL, NVS_READONLY, &nvs) != ESP_OK) {
@@ -700,6 +706,8 @@ static bool restore_wake_state(host_state_t *st, music_snapshot_t *out_snap)
     *out_snap = rec.snap;
     out_snap->snapshot_ms = monotonic_ms();
     out_snap->timestamp_ms = 0;
+    if (out_page) *out_page = (app_page_t)rec.page;
+    if (out_queue_tab) *out_queue_tab = rec.on_queue_tab != 0;
     ESP_LOGI(TAG, "Restored wake state: track=%s", out_snap->has_track ? "yes" : "no");
     return true;
 }
@@ -724,9 +732,12 @@ static void start_native_network(host_state_t *st)
     st->auto_lock_saved = app_game_get_auto_lock_seconds(st->game);
 
     music_snapshot_t restored_snap;
-    const bool restored = restore_wake_state(st, &restored_snap);
+    app_page_t restored_page = APP_PAGE_COVER;
+    bool restored_queue_tab = false;
+    const bool restored = restore_wake_state(st, &restored_snap, &restored_page, &restored_queue_tab);
     if (restored) {
         app_game_set_music(st->game, &restored_snap, monotonic_ms());
+        app_game_restore_page(st->game, restored_page, restored_queue_tab);
     }
 
     char shared_ssid[33] = {0};
