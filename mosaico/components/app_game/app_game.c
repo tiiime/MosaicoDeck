@@ -83,6 +83,19 @@ struct app_game {
     bool vol_dragging;
     int32_t vol_preview;
 
+    /* Bottom-left physical modifier (quick volume / brightness swipe) */
+    bool quick_mod_held;
+    bool quick_was_held;
+    app_quick_axis_t quick_axis;
+    bool quick_touch_active;
+    int32_t quick_start_y;
+    int32_t quick_start_val;
+    float quick_hud_alpha;
+    float quick_hud_linger;
+    float quick_vol_cooldown;
+    int32_t quick_last_sent_vol;
+    uint8_t brightness_percent;
+
     /* Playback state */
     music_snapshot_t music;
     uint64_t last_now_ms;
@@ -128,6 +141,11 @@ static const float COVER_HUD_TIMEOUT_S = 4.5f;
 static const float COVER_HOLD_DELAY_S = 0.18f;
 static const float COVER_HOLD_LOCK_S = 0.68f;
 static const float DRAWER_HUD_TIMEOUT_S = 4.5f;
+static const int32_t BRIGHTNESS_MIN_PCT = 5;
+static const int32_t BRIGHTNESS_MAX_PCT = 100;
+static const float QUICK_DRAG_PX_PER_PCT = 2.6f;
+static const float QUICK_VOL_THROTTLE_S = 0.12f;
+static const float QUICK_HUD_LINGER_S = 0.35f;
 
 static void wake_cover_hud(struct app_game *g)
 {
@@ -351,6 +369,8 @@ app_game_err_t app_game_create(const app_game_config_t *config, app_game_handle_
     g->drawer_hud_timer = DRAWER_HUD_TIMEOUT_S;
     g->drawer_hud_alpha = 1.0f;
     g->drawer_drag_x = 0.0f;
+    g->brightness_percent = (uint8_t)BRIGHTNESS_MAX_PCT;
+    g->quick_last_sent_vol = -1;
     g->music.volume_percent = -1;
     g->music.queue_index = -1;
     g->music.lyrics_active = -1;
@@ -395,6 +415,13 @@ void app_game_reset(app_game_handle_t handle)
     handle->drawer_hud_timer = DRAWER_HUD_TIMEOUT_S;
     handle->drawer_hud_alpha = 1.0f;
     handle->drawer_drag_x = 0.0f;
+    handle->quick_mod_held = false;
+    handle->quick_was_held = false;
+    handle->quick_axis = APP_QUICK_NONE;
+    handle->quick_touch_active = false;
+    handle->quick_hud_alpha = 0.0f;
+    handle->quick_hud_linger = 0.0f;
+    handle->quick_vol_cooldown = 0.0f;
 }
 
 void app_game_set_paused(app_game_handle_t handle, bool paused)
@@ -410,6 +437,110 @@ void app_game_set_pointer(app_game_handle_t handle, int32_t x, int32_t y, bool p
     handle->pointer_x = clamp_i32(x, 0, (int32_t)handle->config.width - 1);
     handle->pointer_y = clamp_i32(y, 0, (int32_t)handle->config.height - 1);
     handle->pointer_down = pressed;
+}
+
+static void commit_quick_volume(struct app_game *g, bool force)
+{
+    if (!g || !g->vol_dragging) return;
+    if (!force && (g->quick_vol_cooldown > 0.0f || g->vol_preview == g->quick_last_sent_vol)) {
+        return;
+    }
+    if (force && g->vol_preview == g->quick_last_sent_vol) {
+        g->music.volume_percent = g->vol_preview;
+        return;
+    }
+    g->music.volume_percent = g->vol_preview;
+    g->quick_last_sent_vol = g->vol_preview;
+    g->quick_vol_cooldown = QUICK_VOL_THROTTLE_S;
+    push_cmd(g, MUSIC_CMD_SET_VOLUME, g->vol_preview);
+}
+
+static bool process_quick_adjust(struct app_game *g, float dt, bool connected)
+{
+    if (g->quick_vol_cooldown > 0.0f) {
+        g->quick_vol_cooldown -= dt;
+        if (g->quick_vol_cooldown < 0.0f) g->quick_vol_cooldown = 0.0f;
+    }
+
+    if (g->quick_mod_held && !g->quick_was_held) {
+        /* Entering quick-adjust mode cancels any normal gesture in flight. */
+        g->drag = DRAG_NONE;
+        g->hold_timer = 0.0f;
+        g->hold_consumed = false;
+        g->lock_hold_progress = 0.0f;
+        g->vol_dragging = false;
+        g->cam_vy = 0.0f;
+        g->queue_scroll_vy = 0.0f;
+        g->quick_axis = APP_QUICK_NONE;
+        g->quick_touch_active = false;
+        g->quick_hud_linger = 0.0f;
+    }
+
+    if (g->quick_mod_held) {
+        g->quick_was_held = true;
+        if (g->auto_lock_seconds > 0u) {
+            g->auto_lock_countdown = (float)g->auto_lock_seconds;
+        }
+        if (g->pointer_down && !g->quick_touch_active) {
+            const int32_t mid_x = (int32_t)(g->config.width / 2u);
+            if (g->pointer_x < mid_x) {
+                if (connected) {
+                    g->quick_axis = APP_QUICK_VOLUME;
+                    g->quick_start_y = g->pointer_y;
+                    g->quick_start_val = (g->music.volume_percent >= 0) ? g->music.volume_percent : 50;
+                    g->vol_dragging = true;
+                    g->vol_preview = clamp_i32(g->quick_start_val, 0, 100);
+                    g->quick_last_sent_vol = g->vol_preview;
+                    g->quick_vol_cooldown = 0.0f;
+                } else {
+                    g->quick_axis = APP_QUICK_NONE;
+                }
+            } else {
+                g->quick_axis = APP_QUICK_BRIGHTNESS;
+                g->quick_start_y = g->pointer_y;
+                g->quick_start_val = (int32_t)g->brightness_percent;
+            }
+            g->quick_touch_active = true;
+        } else if (g->pointer_down && g->quick_touch_active) {
+            int32_t delta_pct = (int32_t)lroundf(
+                (float)(g->quick_start_y - g->pointer_y) / QUICK_DRAG_PX_PER_PCT);
+            if (g->quick_axis == APP_QUICK_VOLUME) {
+                g->vol_preview = clamp_i32(g->quick_start_val + delta_pct, 0, 100);
+                commit_quick_volume(g, false);
+            } else if (g->quick_axis == APP_QUICK_BRIGHTNESS) {
+                g->brightness_percent = (uint8_t)clamp_i32(
+                    g->quick_start_val + delta_pct, BRIGHTNESS_MIN_PCT, BRIGHTNESS_MAX_PCT);
+            }
+        } else if (!g->pointer_down && g->quick_touch_active) {
+            if (g->quick_axis == APP_QUICK_VOLUME && g->vol_dragging) {
+                commit_quick_volume(g, true);
+                g->vol_dragging = false;
+            }
+            g->quick_touch_active = false;
+            g->quick_axis = APP_QUICK_NONE;
+        }
+        g->was_down = g->pointer_down;
+        return true;
+    }
+
+    if (g->quick_was_held) {
+        g->quick_was_held = false;
+        if (g->quick_axis == APP_QUICK_VOLUME && g->vol_dragging) {
+            commit_quick_volume(g, true);
+            g->vol_dragging = false;
+        }
+        g->quick_touch_active = false;
+        g->quick_axis = APP_QUICK_NONE;
+        g->quick_hud_linger = QUICK_HUD_LINGER_S;
+        if (g->pointer_down) {
+            /* Prevent releasing the finger after releasing Boot from triggering a tap. */
+            g->pointer_suppressed = true;
+            g->was_down = true;
+        }
+        return true;
+    }
+
+    return false;
 }
 
 static void process_pointer(struct app_game *g, float dt)
@@ -638,14 +769,18 @@ void app_game_update(app_game_handle_t handle)
     g->tick++;
 
     const bool connected = (g->music.conn_state == MUSIC_CONN_CONNECTED);
+    const bool quick_handled = process_quick_adjust(g, dt, connected);
     if (!connected) {
-        /* QR screen owns the whole device until the desktop client connects. */
-        if (g->pointer_down) {
-            g->pointer_suppressed = true;
-            g->was_down = true;
-        } else {
-            g->pointer_suppressed = false;
-            g->was_down = false;
+        /* QR screen owns the whole device until the desktop client connects,
+         * except bottom-left modifier quick brightness adjustment. */
+        if (!quick_handled) {
+            if (g->pointer_down) {
+                g->pointer_suppressed = true;
+                g->was_down = true;
+            } else {
+                g->pointer_suppressed = false;
+                g->was_down = false;
+            }
         }
         g->target_page = APP_PAGE_COVER;
         g->cam_y = 480.0f;
@@ -670,8 +805,20 @@ void app_game_update(app_game_handle_t handle)
         g->toast_kind = APP_TOAST_NONE;
         g->toast_alpha = 0.0f;
         g->ripple_alpha = 0.0f;
-    } else {
+    } else if (!quick_handled) {
         process_pointer(g, dt);
+    }
+
+    /* Smooth quick-adjust HUD alpha (active while holding Boot or lingering briefly) */
+    if (!g->quick_mod_held && g->quick_hud_linger > 0.0f) {
+        g->quick_hud_linger -= dt;
+        if (g->quick_hud_linger < 0.0f) g->quick_hud_linger = 0.0f;
+    }
+    const float quick_target = (g->quick_mod_held || g->quick_hud_linger > 0.0f) ? 1.0f : 0.0f;
+    const float quick_rate = quick_target > g->quick_hud_alpha ? 0.34f : 0.16f;
+    g->quick_hud_alpha += (quick_target - g->quick_hud_alpha) * quick_rate;
+    if (fabsf(quick_target - g->quick_hud_alpha) < 0.01f) {
+        g->quick_hud_alpha = quick_target;
     }
 
     if (g->demo_mode && g->music.playing && g->music.has_track) {
@@ -862,6 +1009,25 @@ uint16_t app_game_get_auto_lock_seconds(const app_game_handle_t handle)
     return handle ? handle->auto_lock_seconds : 0u;
 }
 
+void app_game_set_quick_modifier(app_game_handle_t handle, bool held)
+{
+    if (handle) {
+        handle->quick_mod_held = held;
+    }
+}
+
+void app_game_set_brightness_percent(app_game_handle_t handle, uint8_t percent)
+{
+    if (!handle) return;
+    handle->brightness_percent = (uint8_t)clamp_i32(
+        (int32_t)percent, BRIGHTNESS_MIN_PCT, BRIGHTNESS_MAX_PCT);
+}
+
+uint8_t app_game_get_brightness_percent(const app_game_handle_t handle)
+{
+    return handle ? handle->brightness_percent : (uint8_t)BRIGHTNESS_MAX_PCT;
+}
+
 void app_game_set_music(app_game_handle_t handle,
                         const music_snapshot_t *snap,
                         uint64_t now_ms)
@@ -1043,6 +1209,10 @@ app_game_snapshot_t app_game_read(app_game_handle_t handle)
     snap.queue_scroll_y = handle->queue_scroll_y;
     snap.vol_dragging = handle->vol_dragging;
     snap.vol_preview = handle->vol_preview;
+    snap.quick_mod_held = handle->quick_mod_held;
+    snap.quick_axis = handle->quick_axis;
+    snap.quick_hud_alpha = handle->quick_hud_alpha;
+    snap.brightness_percent = handle->brightness_percent;
     snap.connected = (handle->music.conn_state == MUSIC_CONN_CONNECTED);
     snap.playing = snap.connected && handle->music.has_track && handle->music.playing;
     snap.has_track = handle->music.has_track;

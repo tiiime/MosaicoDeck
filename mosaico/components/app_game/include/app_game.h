@@ -34,6 +34,12 @@ typedef enum {
     APP_TOAST_UNLOCK,
 } app_toast_kind_t;
 
+typedef enum {
+    APP_QUICK_NONE = 0,
+    APP_QUICK_VOLUME = 1,
+    APP_QUICK_BRIGHTNESS = 2,
+} app_quick_axis_t;
+
 enum {
     APP_EQ_BAR_COUNT = 20,
     APP_PENDING_CMD_CAP = 8,
@@ -88,6 +94,12 @@ typedef struct {
     bool vol_dragging;
     int32_t vol_preview;
 
+    /* Bottom-left physical modifier (GPIO61) quick adjust HUD */
+    bool quick_mod_held;
+    app_quick_axis_t quick_axis;
+    float quick_hud_alpha;
+    uint8_t brightness_percent; /* 5..100 */
+
     /* Playback state */
     bool connected;
     bool playing;
@@ -111,6 +123,13 @@ void app_game_set_now_ms(app_game_handle_t handle, uint64_t now_ms);
 /** Configure auto-lock idle timeout (0=off, 10, 30, or 60 seconds). */
 void app_game_set_auto_lock_seconds(app_game_handle_t handle, uint16_t seconds);
 uint16_t app_game_get_auto_lock_seconds(const app_game_handle_t handle);
+
+/** Update hardware bottom-left modifier button state (held = quick volume/brightness mode). */
+void app_game_set_quick_modifier(app_game_handle_t handle, bool held);
+
+/** Configure / query OLED brightness percentage (clamped to 5..100). */
+void app_game_set_brightness_percent(app_game_handle_t handle, uint8_t percent);
+uint8_t app_game_get_brightness_percent(const app_game_handle_t handle);
 
 /** Push latest playback state snapshot from Mac Core (or demo mode). */
 void app_game_set_music(app_game_handle_t handle,

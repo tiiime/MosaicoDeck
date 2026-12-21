@@ -34,6 +34,12 @@ typedef void (*music_net_asset_cb_t)(music_asset_kind_t kind,
  */
 typedef void (*music_net_state_cb_t)(void *user_ctx);
 
+/**
+ * Optional callback invoked right before remote board_power_off() cuts power
+ * so the runtime can flush the latest UI snapshot to NVS.
+ */
+typedef void (*music_net_power_off_cb_t)(void *user_ctx);
+
 typedef struct {
     const char *wifi_ssid;
     const char *wifi_password;
@@ -44,6 +50,8 @@ typedef struct {
     void *asset_ctx;
     music_net_state_cb_t state_cb;
     void *state_ctx;
+    music_net_power_off_cb_t power_off_cb;
+    void *power_off_ctx;
 } music_net_config_t;
 
 esp_err_t music_net_create(const music_net_config_t *config,

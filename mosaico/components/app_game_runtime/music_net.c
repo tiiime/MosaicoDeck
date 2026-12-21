@@ -29,15 +29,26 @@
 #include "lwip/inet.h"
 #include "lwip/netdb.h"
 #include "lwip/sockets.h"
+#include "mbedtls/platform_util.h"
 #include "mdns.h"
 #include "nvs.h"
 
 static const char *TAG = "music_net";
 static const char *NVS_NAMESPACE = "music_net";
 
+#define WIFI_AP_CACHE_MAGIC 0x57415031u /* "WAP1" */
+
+typedef struct {
+    uint32_t magic;
+    uint32_t ssid_hash;
+    uint8_t bssid[6];
+    uint8_t channel;
+    uint8_t reserved;
+} wifi_ap_cache_t;
+
 enum {
     NET_TASK_STACK = 8192,
-    NET_TASK_PRIO = 4,
+    NET_TASK_PRIO = 3,
     ASSET_TASK_STACK = 8192,
     ASSET_TASK_PRIO = 3,
     NET_CMD_QUEUE_LEN = 16,
@@ -66,6 +77,7 @@ static const asset_slot_desc_t k_asset_slots[ASSET_SLOT_COUNT] = {
 struct music_net_t {
     music_net_config_t config;
     SemaphoreHandle_t mutex;
+    SemaphoreHandle_t wifi_lock;
     EventGroupHandle_t wifi_events;
     QueueHandle_t cmd_queue;
     TaskHandle_t task;
@@ -79,10 +91,17 @@ struct music_net_t {
     atomic_bool suspend_requested;
     atomic_bool suspended_ack;
     atomic_bool resume_hold;
+    atomic_bool wifi_init_done;
+    atomic_bool using_fast_ap_hint;
     uint64_t resume_hold_since_ms;
     bool wifi_configured;
     bool wifi_started;
     bool mdns_ready;
+    uint32_t wifi_ssid_hash;
+    wifi_ap_cache_t cached_ap;
+    bool has_cached_ap;
+    char pending_ssid[33];
+    char pending_pass[65];
 
     music_snapshot_t snapshot;
     music_snapshot_t rx_snapshot;
@@ -107,6 +126,17 @@ struct music_net_t {
     bool host_clock_valid;
     int64_t host_clock_offset_ms;
 };
+
+static uint32_t fnv1a_32(const char *s)
+{
+    uint32_t h = 2166136261u;
+    if (!s) return h;
+    while (*s) {
+        h ^= (uint8_t)(*s++);
+        h *= 16777619u;
+    }
+    return h;
+}
 
 static uint64_t monotonic_ms(void)
 {
@@ -167,11 +197,52 @@ static void load_cached_host(music_net_handle_t net)
     if (nvs_get_str(nvs, "pair_token", net->pair_token, &len) != ESP_OK) {
         net->pair_token[0] = '\0';
     }
+    wifi_ap_cache_t ap = {0};
+    size_t ap_len = sizeof(ap);
+    if (nvs_get_blob(nvs, "wifi_ap", &ap, &ap_len) == ESP_OK &&
+        ap_len == sizeof(ap) && ap.magic == WIFI_AP_CACHE_MAGIC &&
+        ap.channel >= 1u && ap.channel <= 14u) {
+        net->cached_ap = ap;
+        net->has_cached_ap = true;
+    }
     nvs_close(nvs);
     if (net->cached_host[0]) {
         ESP_LOGI(TAG, "Loaded cached Mac Core %s:%u from NVS",
                  net->cached_host, (unsigned)net->cached_port);
     }
+}
+
+static void save_cached_ap(music_net_handle_t net, const uint8_t bssid[6], uint8_t channel)
+{
+    if (!bssid || channel < 1u || channel > 14u) {
+        return;
+    }
+    if (net->has_cached_ap &&
+        net->cached_ap.ssid_hash == net->wifi_ssid_hash &&
+        net->cached_ap.channel == channel &&
+        memcmp(net->cached_ap.bssid, bssid, 6) == 0) {
+        return;
+    }
+    wifi_ap_cache_t ap = {
+        .magic = WIFI_AP_CACHE_MAGIC,
+        .ssid_hash = net->wifi_ssid_hash,
+        .channel = channel,
+        .reserved = 0,
+    };
+    memcpy(ap.bssid, bssid, 6);
+    nvs_handle_t nvs = 0;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs) != ESP_OK) {
+        return;
+    }
+    if (nvs_set_blob(nvs, "wifi_ap", &ap, sizeof(ap)) == ESP_OK) {
+        (void)nvs_commit(nvs);
+        net->cached_ap = ap;
+        net->has_cached_ap = true;
+        ESP_LOGI(TAG, "Cached Wi-Fi AP ch=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x",
+                 (unsigned)channel,
+                 bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
+    }
+    nvs_close(nvs);
 }
 
 static void save_cached_host(music_net_handle_t net, const char *host, uint16_t port)
@@ -247,10 +318,26 @@ static void on_wifi_event(void *ctx, esp_event_base_t base, int32_t id, void *da
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         set_conn_status(net, MUSIC_CONN_WIFI_CONNECTING, "Wi-Fi connecting...");
         (void)esp_wifi_connect();
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
+        const wifi_event_sta_connected_t *ev = data;
+        atomic_store(&net->using_fast_ap_hint, false);
+        if (ev) {
+            save_cached_ap(net, ev->bssid, ev->channel);
+        }
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         xEventGroupClearBits(net->wifi_events, WIFI_BIT_CONNECTED);
         set_conn_status(net, MUSIC_CONN_WIFI_CONNECTING, "Wi-Fi reconnecting...");
         if (!atomic_load(&net->stop_requested)) {
+            if (atomic_exchange(&net->using_fast_ap_hint, false)) {
+                ESP_LOGW(TAG, "Fast Wi-Fi AP hint missed; falling back to full scan");
+                wifi_config_t cfg = {0};
+                if (esp_wifi_get_config(WIFI_IF_STA, &cfg) == ESP_OK) {
+                    cfg.sta.channel = 0;
+                    cfg.sta.bssid_set = false;
+                    memset(cfg.sta.bssid, 0, sizeof(cfg.sta.bssid));
+                    (void)esp_wifi_set_config(WIFI_IF_STA, &cfg);
+                }
+            }
             (void)esp_wifi_connect();
         }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
@@ -652,8 +739,19 @@ static void flush_queued_commands(music_net_handle_t net, int sock)
     }
 }
 
-static void board_power_off(void)
+static void expire_resume_hold_if_needed(music_net_handle_t net)
 {
+    if (atomic_load(&net->resume_hold) &&
+        monotonic_ms() - net->resume_hold_since_ms > 10000u) {
+        atomic_store(&net->resume_hold, false);
+    }
+}
+
+static void board_power_off(music_net_handle_t net)
+{
+    if (net && net->config.power_off_cb) {
+        net->config.power_off_cb(net->config.power_off_ctx);
+    }
     const gpio_num_t pin = GPIO_NUM_57; /* PWR_SW shutdown signal (active low, open-drain) */
     ESP_LOGI(TAG, "Powering off board via PWR_SW GPIO%d", (int)pin);
     gpio_set_level(pin, 1);
@@ -762,7 +860,7 @@ static void run_ws_session(music_net_handle_t net, int sock)
         }
         if (opcode == 0x1u) {
             if (strstr(net->ws_rx_buf, "power_off")) {
-                board_power_off();
+                board_power_off(net);
                 continue;
             }
             if (strstr(net->ws_rx_buf, "\"type\":\"pair_ok\"")) {
@@ -776,10 +874,12 @@ static void run_ws_session(music_net_handle_t net, int sock)
                 continue;
             }
             if (strstr(net->ws_rx_buf, "\"type\":\"pair_wait\"")) {
+                atomic_store(&net->resume_hold, false);
                 set_conn_status(net, MUSIC_CONN_DISCOVERING, "Approve pairing on Mac");
                 continue;
             }
             if (strstr(net->ws_rx_buf, "\"type\":\"pair_deny\"")) {
+                atomic_store(&net->resume_hold, false);
                 set_conn_status(net, MUSIC_CONN_DISCONNECTED, "Pairing denied on Mac");
                 denied = true;
                 break;
@@ -877,10 +977,126 @@ static void interruptible_delay(music_net_handle_t net, uint32_t ms)
     }
 }
 
+static bool wifi_stack_init_once(music_net_handle_t net)
+{
+    const uint64_t t0 = monotonic_ms();
+    esp_err_t err = esp_netif_init();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "esp_netif_init failed: %s", esp_err_to_name(err));
+        goto fail;
+    }
+    err = esp_event_loop_create_default();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "esp_event_loop_create_default failed: %s", esp_err_to_name(err));
+        goto fail;
+    }
+
+    net->sta_netif = esp_netif_create_default_wifi_sta();
+    if (!net->sta_netif) {
+        ESP_LOGW(TAG, "esp_netif_create_default_wifi_sta failed");
+        goto fail;
+    }
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    err = esp_wifi_init(&cfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_wifi_init failed: %s", esp_err_to_name(err));
+        goto fail;
+    }
+
+    err = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                              on_wifi_event, net, &net->wifi_handler);
+    if (err != ESP_OK) {
+        goto fail;
+    }
+    err = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                              on_wifi_event, net, &net->ip_handler);
+    if (err != ESP_OK) {
+        goto fail;
+    }
+
+    wifi_config_t wifi_cfg = {0};
+    snprintf((char *)wifi_cfg.sta.ssid, sizeof(wifi_cfg.sta.ssid), "%s", net->pending_ssid);
+    if (net->pending_pass[0]) {
+        snprintf((char *)wifi_cfg.sta.password, sizeof(wifi_cfg.sta.password), "%s",
+                 net->pending_pass);
+    }
+    wifi_cfg.sta.scan_method = WIFI_FAST_SCAN;
+    wifi_cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+    wifi_cfg.sta.pmf_cfg.capable = true;
+
+    bool fast_hint = false;
+    if (net->has_cached_ap &&
+        net->cached_ap.ssid_hash == net->wifi_ssid_hash &&
+        net->cached_ap.channel >= 1u && net->cached_ap.channel <= 14u) {
+        wifi_cfg.sta.channel = net->cached_ap.channel;
+        wifi_cfg.sta.bssid_set = true;
+        memcpy(wifi_cfg.sta.bssid, net->cached_ap.bssid, 6);
+        fast_hint = true;
+    }
+    atomic_store(&net->using_fast_ap_hint, fast_hint);
+
+    mbedtls_platform_zeroize(net->pending_ssid, sizeof(net->pending_ssid));
+    mbedtls_platform_zeroize(net->pending_pass, sizeof(net->pending_pass));
+
+    xSemaphoreTake(net->wifi_lock, portMAX_DELAY);
+    err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err == ESP_OK) {
+        err = esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg);
+    }
+    if (err == ESP_OK) {
+        net->wifi_configured = true;
+        if (!atomic_load(&net->stop_requested) && !atomic_load(&net->suspend_requested)) {
+            err = esp_wifi_start();
+            if (err == ESP_OK) {
+                (void)esp_wifi_set_ps(WIFI_PS_NONE);
+                net->wifi_started = true;
+            }
+        }
+    }
+    xSemaphoreGive(net->wifi_lock);
+    mbedtls_platform_zeroize(&wifi_cfg, sizeof(wifi_cfg));
+
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Wi-Fi start failed: %s", esp_err_to_name(err));
+        goto fail;
+    }
+
+    ESP_LOGI(TAG, "Async Wi-Fi ready in %llu ms (fast_ap_hint=%d ch=%u)",
+             (unsigned long long)(monotonic_ms() - t0),
+             fast_hint ? 1 : 0,
+             fast_hint ? (unsigned)net->cached_ap.channel : 0u);
+
+    if (net->config.enable_mdns && !atomic_load(&net->stop_requested)) {
+        esp_err_t mdns_err = mdns_init();
+        if (mdns_err == ESP_OK) {
+            net->mdns_ready = true;
+        } else {
+            ESP_LOGW(TAG, "mdns_init returned %s; cached/static host fallback active",
+                     esp_err_to_name(mdns_err));
+        }
+    }
+
+    atomic_store(&net->wifi_init_done, true);
+    return true;
+
+fail:
+    mbedtls_platform_zeroize(net->pending_ssid, sizeof(net->pending_ssid));
+    mbedtls_platform_zeroize(net->pending_pass, sizeof(net->pending_pass));
+    atomic_store(&net->wifi_init_done, true);
+    set_conn_status(net, MUSIC_CONN_DISCONNECTED, "Wi-Fi init failed");
+    return false;
+}
+
 static void music_net_task(void *arg)
 {
     music_net_handle_t net = arg;
     uint32_t backoff_ms = 600u;
+
+    if (!wifi_stack_init_once(net)) {
+        vTaskDelete(NULL);
+        return;
+    }
 
     while (!atomic_load(&net->stop_requested)) {
         if (atomic_load(&net->suspend_requested)) {
@@ -910,6 +1126,7 @@ static void music_net_task(void *arg)
             if (atomic_load(&net->suspend_requested)) {
                 continue;
             }
+            expire_resume_hold_if_needed(net);
             char msg[MUSIC_STR_STATUS_MAX];
             if (net->resolved_host[0]) {
                 snprintf(msg, sizeof(msg), "Retry %.30s:%u",
@@ -932,6 +1149,7 @@ static void music_net_task(void *arg)
             continue;
         }
         if (!atomic_load(&net->stop_requested)) {
+            expire_resume_hold_if_needed(net);
             set_conn_status(net, MUSIC_CONN_DISCONNECTED, "Disconnected - retrying");
             interruptible_delay(net, 400);
         }
@@ -956,20 +1174,32 @@ esp_err_t music_net_create(const music_net_config_t *config,
         return ESP_ERR_NO_MEM;
     }
     net->config = *config;
+    if (config->wifi_ssid && config->wifi_ssid[0]) {
+        snprintf(net->pending_ssid, sizeof(net->pending_ssid), "%s", config->wifi_ssid);
+        net->wifi_ssid_hash = fnv1a_32(net->pending_ssid);
+    }
+    if (config->wifi_password && config->wifi_password[0]) {
+        snprintf(net->pending_pass, sizeof(net->pending_pass), "%s", config->wifi_password);
+    }
     if (config->static_host && config->static_host[0]) {
         snprintf(net->static_host, sizeof(net->static_host), "%s", config->static_host);
     }
+    /* Never retain raw pointers to caller-owned stack/temporary buffers. */
+    net->config.wifi_ssid = NULL;
+    net->config.wifi_password = NULL;
     net->config.static_host = NULL;
+
     net->snapshot.conn_state = MUSIC_CONN_DISCONNECTED;
     net->snapshot.volume_percent = -1;
     snprintf(net->snapshot.source_mode, sizeof(net->snapshot.source_mode), "auto");
     snprintf(net->snapshot.status_text, sizeof(net->snapshot.status_text), "Initializing Wi-Fi");
 
     net->mutex = xSemaphoreCreateMutex();
+    net->wifi_lock = xSemaphoreCreateMutex();
     net->wifi_events = xEventGroupCreate();
     net->cmd_queue = xQueueCreate(NET_CMD_QUEUE_LEN, sizeof(music_command_msg_t));
     net->resume_sem = xSemaphoreCreateBinary();
-    if (!net->mutex || !net->wifi_events || !net->cmd_queue || !net->resume_sem) {
+    if (!net->mutex || !net->wifi_lock || !net->wifi_events || !net->cmd_queue || !net->resume_sem) {
         music_net_delete(net);
         return ESP_ERR_NO_MEM;
     }
@@ -985,88 +1215,25 @@ esp_err_t music_net_start(music_net_handle_t net)
     if (!net) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (!net->config.wifi_ssid || !net->config.wifi_ssid[0]) {
+    if (!net->pending_ssid[0]) {
         ESP_LOGW(TAG, "No saved Wi-Fi credentials; configure Wi-Fi in Vibe Mode");
         atomic_store(&net->resume_hold, false);
+        atomic_store(&net->wifi_init_done, true);
         set_conn_status(net, MUSIC_CONN_DISCONNECTED, "Set Wi-Fi in menuconfig");
         return ESP_OK;
     }
 
-    esp_err_t err = esp_netif_init();
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        return err;
-    }
-    err = esp_event_loop_create_default();
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        return err;
-    }
-
-    net->sta_netif = esp_netif_create_default_wifi_sta();
-    if (!net->sta_netif) {
-        return ESP_ERR_NO_MEM;
-    }
-
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    err = esp_wifi_init(&cfg);
-    if (err != ESP_OK) {
-        return err;
-    }
-
-    err = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
-                                              on_wifi_event, net, &net->wifi_handler);
-    if (err != ESP_OK) {
-        return err;
-    }
-    err = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
-                                              on_wifi_event, net, &net->ip_handler);
-    if (err != ESP_OK) {
-        return err;
-    }
-
-    wifi_config_t wifi_cfg = {0};
-    snprintf((char *)wifi_cfg.sta.ssid, sizeof(wifi_cfg.sta.ssid), "%s", net->config.wifi_ssid);
-    if (net->config.wifi_password && net->config.wifi_password[0]) {
-        snprintf((char *)wifi_cfg.sta.password, sizeof(wifi_cfg.sta.password), "%s",
-                 net->config.wifi_password);
-    }
-    wifi_cfg.sta.scan_method = WIFI_FAST_SCAN;
-    wifi_cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
-    wifi_cfg.sta.pmf_cfg.capable = true;
-
-    err = esp_wifi_set_mode(WIFI_MODE_STA);
-    if (err == ESP_OK) {
-        err = esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg);
-    }
-    if (err == ESP_OK) {
-        err = esp_wifi_start();
-    }
-    if (err != ESP_OK) {
-        return err;
-    }
-    (void)esp_wifi_set_ps(WIFI_PS_NONE);
-    net->wifi_configured = true;
-    net->wifi_started = true;
-    /* Caller may wipe/free credential buffers right after music_net_start(). */
-    net->config.wifi_ssid = NULL;
-    net->config.wifi_password = NULL;
-
-    if (net->config.enable_mdns) {
-        esp_err_t mdns_err = mdns_init();
-        if (mdns_err == ESP_OK) {
-            net->mdns_ready = true;
-        } else {
-            ESP_LOGW(TAG, "mdns_init returned %s; cached/static host fallback active",
-                     esp_err_to_name(mdns_err));
-        }
-    }
-
     atomic_store(&net->stop_requested, false);
-    if (xTaskCreate(music_asset_task, "music_asset", ASSET_TASK_STACK, net,
-                    ASSET_TASK_PRIO, &net->asset_task) != pdPASS) {
+    atomic_store(&net->wifi_init_done, false);
+    /* Pin background network & asset tasks to Core 0 (below display worker priority 4)
+     * so Raylib on Core 1 renders the first frame immediately without waiting ~3.5s
+     * for esp_wifi_init(). */
+    if (xTaskCreatePinnedToCore(music_asset_task, "music_asset", ASSET_TASK_STACK, net,
+                                ASSET_TASK_PRIO, &net->asset_task, 0) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
-    if (xTaskCreate(music_net_task, "music_net", NET_TASK_STACK, net,
-                    NET_TASK_PRIO, &net->task) != pdPASS) {
+    if (xTaskCreatePinnedToCore(music_net_task, "music_net", NET_TASK_STACK, net,
+                                NET_TASK_PRIO, &net->task, 0) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
@@ -1084,10 +1251,14 @@ void music_net_stop(music_net_handle_t net)
     if (net->asset_task) {
         xTaskNotifyGive(net->asset_task);
     }
-    if (net->wifi_started) {
-        (void)esp_wifi_disconnect();
-        (void)esp_wifi_stop();
-        net->wifi_started = false;
+    if (net->wifi_lock) {
+        xSemaphoreTake(net->wifi_lock, portMAX_DELAY);
+        if (net->wifi_started) {
+            (void)esp_wifi_disconnect();
+            (void)esp_wifi_stop();
+            net->wifi_started = false;
+        }
+        xSemaphoreGive(net->wifi_lock);
     }
 }
 
@@ -1115,15 +1286,29 @@ void music_net_suspend(music_net_handle_t net)
     net->resume_hold_since_ms = monotonic_ms();
     atomic_store(&net->suspend_requested, true);
     /* Cut Wi-Fi first so RF/TCP activity cannot keep the chip out of light sleep. */
-    if (net->wifi_started) {
-        (void)esp_wifi_disconnect();
-        (void)esp_wifi_stop();
-        net->wifi_started = false;
+    if (net->wifi_lock) {
+        xSemaphoreTake(net->wifi_lock, portMAX_DELAY);
+        if (net->wifi_started) {
+            (void)esp_wifi_disconnect();
+            (void)esp_wifi_stop();
+            net->wifi_started = false;
+        }
+        xSemaphoreGive(net->wifi_lock);
     }
     if (net->task) {
-        for (int i = 0; i < 300 && !atomic_load(&net->suspended_ack); ++i) {
+        const int wait_ticks = atomic_load(&net->wifi_init_done) ? 300 : 600;
+        for (int i = 0; i < wait_ticks && !atomic_load(&net->suspended_ack); ++i) {
             vTaskDelay(pdMS_TO_TICKS(10));
         }
+    }
+    if (net->wifi_lock) {
+        xSemaphoreTake(net->wifi_lock, portMAX_DELAY);
+        if (net->wifi_started) {
+            (void)esp_wifi_disconnect();
+            (void)esp_wifi_stop();
+            net->wifi_started = false;
+        }
+        xSemaphoreGive(net->wifi_lock);
     }
     xEventGroupClearBits(net->wifi_events, WIFI_BIT_CONNECTED);
     ESP_LOGI(TAG, "Network suspended (ack=%d); holding last snapshot for wake display",
@@ -1138,15 +1323,19 @@ void music_net_resume(music_net_handle_t net)
     atomic_store(&net->resume_hold, true);
     net->resume_hold_since_ms = monotonic_ms();
     atomic_store(&net->suspend_requested, false);
-    if (!net->wifi_started && net->wifi_configured) {
-        esp_err_t err = esp_wifi_start();
-        if (err == ESP_OK) {
-            net->wifi_started = true;
-            (void)esp_wifi_set_ps(WIFI_PS_NONE);
-            ESP_LOGI(TAG, "Wi-Fi restarted on wake");
-        } else {
-            ESP_LOGW(TAG, "Wi-Fi resume failed: %s", esp_err_to_name(err));
+    if (net->wifi_lock) {
+        xSemaphoreTake(net->wifi_lock, portMAX_DELAY);
+        if (!net->wifi_started && net->wifi_configured) {
+            esp_err_t err = esp_wifi_start();
+            if (err == ESP_OK) {
+                net->wifi_started = true;
+                (void)esp_wifi_set_ps(WIFI_PS_NONE);
+                ESP_LOGI(TAG, "Wi-Fi restarted on wake");
+            } else {
+                ESP_LOGW(TAG, "Wi-Fi resume failed: %s", esp_err_to_name(err));
+            }
         }
+        xSemaphoreGive(net->wifi_lock);
     }
     music_command_msg_t refresh = {.cmd = MUSIC_CMD_REFRESH, .value = 0};
     (void)music_net_send_command(net, refresh);
@@ -1166,6 +1355,8 @@ void music_net_delete(music_net_handle_t net)
         return;
     }
     music_net_stop(net);
+    mbedtls_platform_zeroize(net->pending_ssid, sizeof(net->pending_ssid));
+    mbedtls_platform_zeroize(net->pending_pass, sizeof(net->pending_pass));
     if (net->wifi_handler) {
         (void)esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID,
                                                     net->wifi_handler);
@@ -1182,6 +1373,9 @@ void music_net_delete(music_net_handle_t net)
     }
     if (net->wifi_events) {
         vEventGroupDelete(net->wifi_events);
+    }
+    if (net->wifi_lock) {
+        vSemaphoreDelete(net->wifi_lock);
     }
     if (net->mutex) {
         vSemaphoreDelete(net->mutex);

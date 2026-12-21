@@ -28,6 +28,7 @@
 #include "esp_system.h"
 #include "hal/wdt_hal.h"
 #include "soc/rtc.h"
+#include "esp_lcd_co5300.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
@@ -66,6 +67,8 @@ static int64_t s_last_diag_log_ms;
 
 #define TOP_BUTTON_GPIO GPIO_NUM_7
 #define TOP_BUTTON_DEBOUNCE_FRAMES 3U
+#define BOTTOM_LEFT_BUTTON_GPIO GPIO_NUM_61
+#define BOTTOM_LEFT_BUTTON_DEBOUNCE_FRAMES 2U
 #define LIGHT_SLEEP_TO_DEEP_US (60ULL * 1000000ULL)
 #define WAKE_GLYPH_MAX_BYTES 16000U
 #define WAKE_COVER_MAX_BYTES 22000U
@@ -120,12 +123,23 @@ typedef struct {
     music_snapshot_t net_snap;
     atomic_bool state_dirty;
     uint16_t auto_lock_saved;
+    uint8_t brightness_applied;
+    uint8_t brightness_saved;
+    int64_t last_brightness_apply_ms;
     bool top_button_latched;
     uint8_t top_button_ticks;
+    bool bottom_left_held;
+    uint8_t bottom_left_ticks;
     uint8_t *wake_glyph_pack;
     size_t wake_glyph_size;
     uint8_t *wake_cover_jpeg;
     size_t wake_cover_size;
+    atomic_uint_least32_t wake_glyph_hash;
+    atomic_uint_least32_t wake_cover_hash;
+    uint32_t saved_snap_hash;
+    uint32_t saved_glyph_hash;
+    uint32_t saved_cover_hash;
+    int64_t persist_due_ms;
 #endif
 } host_state_t;
 
@@ -226,6 +240,20 @@ static void draw_px_speaker(int x, int y, int s, Color c)
     DrawRectangle(x + s * 3, y,         s,     s * 7, c);
     DrawRectangle(x + s * 5, y + s * 2, s,     s * 3, c);
     DrawRectangle(x + s * 7, y + s,     s,     s * 5, c);
+}
+
+static void draw_px_sun(int cx, int cy, int s, Color c)
+{
+    /* Crisp 7x7 pixel sun icon for OLED brightness meter */
+    DrawRectangle(cx - s,     cy - s,     s * 3, s * 3, c);
+    DrawRectangle(cx,         cy - s * 3, s,     s,     c);
+    DrawRectangle(cx,         cy + s * 3, s,     s,     c);
+    DrawRectangle(cx - s * 3, cy,         s,     s,     c);
+    DrawRectangle(cx + s * 3, cy,         s,     s,     c);
+    DrawRectangle(cx - s * 2, cy - s * 2, s,     s,     c);
+    DrawRectangle(cx + s * 2, cy - s * 2, s,     s,     c);
+    DrawRectangle(cx - s * 2, cy + s * 2, s,     s,     c);
+    DrawRectangle(cx + s * 2, cy + s * 2, s,     s,     c);
 }
 
 static void draw_px_lock(int cx, int cy, int s, Color c, Color bg, bool unlocked)
@@ -533,6 +561,44 @@ static uint64_t monotonic_ms(void)
     return (uint64_t)(esp_timer_get_time() / 1000LL);
 }
 
+static uint32_t fnv1a_bytes(const void *data, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint32_t)p[i];
+        h *= 16777619u;
+    }
+    return h ? h : 1u;
+}
+
+static uint32_t compute_snap_hash(const music_snapshot_t *snap, app_page_t page, bool on_queue_tab)
+{
+    uint32_t h = 2166136261u;
+    const uint8_t meta[4] = {
+        (uint8_t)page,
+        on_queue_tab ? 1u : 0u,
+        snap && snap->has_track ? 1u : 0u,
+        snap && snap->hide_queue ? 1u : 0u,
+    };
+    for (size_t i = 0; i < sizeof(meta); ++i) {
+        h ^= meta[i];
+        h *= 16777619u;
+    }
+    if (snap) {
+        const char *fields[4] = {snap->title_utf8, snap->artist_utf8, snap->title, snap->artist};
+        for (int f = 0; f < 4; ++f) {
+            for (const unsigned char *p = (const unsigned char *)fields[f]; *p; ++p) {
+                h ^= (uint32_t)*p;
+                h *= 16777619u;
+            }
+            h ^= 0xFFu;
+            h *= 16777619u;
+        }
+    }
+    return h ? h : 1u;
+}
+
 static void on_net_state_cb(void *ctx)
 {
     host_state_t *st = ctx;
@@ -565,6 +631,7 @@ static void on_net_asset_cb(music_asset_kind_t kind, const void *data, size_t si
                 free(st->wake_glyph_pack);
                 st->wake_glyph_pack = wake_copy;
                 st->wake_glyph_size = size;
+                atomic_store(&st->wake_glyph_hash, fnv1a_bytes(wake_copy, size));
                 wake_copy = NULL;
             }
             xSemaphoreGive(st->lock);
@@ -600,6 +667,7 @@ static void on_net_asset_cb(music_asset_kind_t kind, const void *data, size_t si
             free(st->wake_cover_jpeg);
             st->wake_cover_jpeg = wake_copy;
             st->wake_cover_size = size;
+            atomic_store(&st->wake_cover_hash, fnv1a_bytes(wake_copy, size));
             wake_copy = NULL;
         }
         xSemaphoreGive(st->lock);
@@ -610,6 +678,7 @@ static void on_net_asset_cb(music_asset_kind_t kind, const void *data, size_t si
 }
 
 static void swap_cover_texture(host_state_t *st, music_rgb565_tex_t *next);
+static void apply_display_brightness(host_state_t *st, uint8_t percent, bool flush_first);
 
 static void diag_store_locked(reboot_diag_t *rec)
 {
@@ -673,67 +742,101 @@ static void diag_boot(void)
     s_diag_ready = true;
 }
 
-static void persist_wake_state(host_state_t *st)
+static void persist_wake_state(host_state_t *st, bool force_snap)
 {
-    if (!st->net) return;
+    if (!st || !st->net || !st->game) return;
     music_snapshot_t snap;
     music_net_get_snapshot(st->net, &snap);
+    /* Never overwrite a good cached cover/track with a disconnected or empty state. */
+    if (snap.conn_state != MUSIC_CONN_CONNECTED || !snap.has_track) {
+        return;
+    }
     const uint64_t now = monotonic_ms();
     snap.elapsed_ms = music_snapshot_elapsed_ms(&snap, now);
     snap.snapshot_ms = now;
+
+    const app_game_snapshot_t ui = app_game_read(st->game);
+    const uint32_t snap_h = compute_snap_hash(&snap, ui.target_page, ui.on_queue_tab);
+    const uint32_t glyph_h = atomic_load(&st->wake_glyph_hash);
+    const uint32_t cover_h = atomic_load(&st->wake_cover_hash);
+
+    const bool write_snap = force_snap || (snap_h != st->saved_snap_hash);
+    const bool write_glyph = (glyph_h != 0u && glyph_h != st->saved_glyph_hash);
+    const bool write_cover = (cover_h != 0u && cover_h != st->saved_cover_hash);
+    if (!write_snap && !write_glyph && !write_cover) {
+        return;
+    }
 
     nvs_handle_t nvs = 0;
     if (nvs_open(NVS_NAMESPACE_LOCAL, NVS_READWRITE, &nvs) != ESP_OK) {
         ESP_LOGW(TAG, "NVS open failed; skipping wake snapshot persistence");
         return;
     }
-    (void)nvs_erase_key(nvs, "wk_snap");
-    (void)nvs_erase_key(nvs, "wk_glyph");
-    (void)nvs_erase_key(nvs, "wk_cover");
-    (void)nvs_commit(nvs);
 
-    const app_game_snapshot_t ui = app_game_read(st->game);
-    wake_snapshot_record_t rec = {
-        .magic = WAKE_SNAPSHOT_MAGIC,
-        .version = WAKE_SNAPSHOT_VERSION,
-        .page = (uint8_t)ui.target_page,
-        .on_queue_tab = ui.on_queue_tab ? 1u : 0u,
-        .reserved = 0,
-        .snap = snap,
-    };
-    esp_err_t err = nvs_set_blob(nvs, "wk_snap", &rec, sizeof(rec));
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Persist wake snapshot failed: %s", esp_err_to_name(err));
-    }
+    size_t snap_size = 0;
     size_t glyph_size = 0;
     size_t cover_size = 0;
-    if (xSemaphoreTake(st->lock, pdMS_TO_TICKS(200)) == pdTRUE) {
-        if (st->wake_glyph_pack && st->wake_glyph_size > 0 &&
+
+    if (write_snap) {
+        wake_snapshot_record_t rec = {
+            .magic = WAKE_SNAPSHOT_MAGIC,
+            .version = WAKE_SNAPSHOT_VERSION,
+            .page = (uint8_t)ui.target_page,
+            .on_queue_tab = ui.on_queue_tab ? 1u : 0u,
+            .reserved = 0,
+            .snap = snap,
+        };
+        (void)nvs_erase_key(nvs, "wk_snap");
+        esp_err_t err = nvs_set_blob(nvs, "wk_snap", &rec, sizeof(rec));
+        if (err == ESP_OK) {
+            snap_size = sizeof(rec);
+            st->saved_snap_hash = snap_h;
+        } else {
+            ESP_LOGW(TAG, "Persist wake snapshot failed: %s", esp_err_to_name(err));
+        }
+    }
+
+    if ((write_glyph || write_cover) &&
+        st->lock && xSemaphoreTake(st->lock, pdMS_TO_TICKS(200)) == pdTRUE) {
+        if (write_glyph && st->wake_glyph_pack && st->wake_glyph_size > 0 &&
             st->wake_glyph_size <= WAKE_GLYPH_MAX_BYTES) {
-            glyph_size = st->wake_glyph_size;
-            err = nvs_set_blob(nvs, "wk_glyph", st->wake_glyph_pack, glyph_size);
-            if (err != ESP_OK) {
+            (void)nvs_erase_key(nvs, "wk_glyph");
+            esp_err_t err = nvs_set_blob(nvs, "wk_glyph", st->wake_glyph_pack, st->wake_glyph_size);
+            if (err == ESP_OK) {
+                glyph_size = st->wake_glyph_size;
+                st->saved_glyph_hash = atomic_load(&st->wake_glyph_hash);
+            } else {
                 (void)nvs_erase_key(nvs, "wk_glyph");
-                glyph_size = 0;
                 ESP_LOGW(TAG, "Persist wake glyphs failed: %s", esp_err_to_name(err));
             }
         }
-        if (st->wake_cover_jpeg && st->wake_cover_size > 0 &&
+        if (write_cover && st->wake_cover_jpeg && st->wake_cover_size > 0 &&
             st->wake_cover_size <= WAKE_COVER_MAX_BYTES) {
-            cover_size = st->wake_cover_size;
-            err = nvs_set_blob(nvs, "wk_cover", st->wake_cover_jpeg, cover_size);
-            if (err != ESP_OK) {
+            (void)nvs_erase_key(nvs, "wk_cover");
+            esp_err_t err = nvs_set_blob(nvs, "wk_cover", st->wake_cover_jpeg, st->wake_cover_size);
+            if (err == ESP_OK) {
+                cover_size = st->wake_cover_size;
+                st->saved_cover_hash = atomic_load(&st->wake_cover_hash);
+            } else {
                 (void)nvs_erase_key(nvs, "wk_cover");
-                cover_size = 0;
                 ESP_LOGW(TAG, "Persist wake cover failed: %s", esp_err_to_name(err));
             }
         }
         xSemaphoreGive(st->lock);
     }
+
     (void)nvs_commit(nvs);
     nvs_close(nvs);
-    ESP_LOGI(TAG, "Persisted wake state: snap=%u glyph=%u cover=%u bytes",
-             (unsigned)sizeof(rec), (unsigned)glyph_size, (unsigned)cover_size);
+    ESP_LOGI(TAG, "Persisted boot/wake state: snap=%u glyph=%u cover=%u bytes",
+             (unsigned)snap_size, (unsigned)glyph_size, (unsigned)cover_size);
+}
+
+static void on_net_power_off_cb(void *ctx)
+{
+    host_state_t *st = ctx;
+    if (st) {
+        persist_wake_state(st, true);
+    }
 }
 
 static bool restore_wake_state(host_state_t *st, music_snapshot_t *out_snap,
@@ -760,6 +863,9 @@ static bool restore_wake_state(host_state_t *st, music_snapshot_t *out_snap,
             size_t got = len;
             if (nvs_get_blob(nvs, "wk_glyph", buf, &got) == ESP_OK) {
                 (void)music_glyph_cache_ingest(st->glyphs, buf, got);
+                uint32_t gh = fnv1a_bytes(buf, got);
+                st->saved_glyph_hash = gh;
+                atomic_store(&st->wake_glyph_hash, gh);
             }
             free(buf);
         }
@@ -775,27 +881,28 @@ static bool restore_wake_state(host_state_t *st, music_snapshot_t *out_snap,
                 if (music_jpeg_decode_rgb565(buf, got, &tex) == ESP_OK) {
                     swap_cover_texture(st, &tex);
                 }
+                uint32_t ch = fnv1a_bytes(buf, got);
+                st->saved_cover_hash = ch;
+                atomic_store(&st->wake_cover_hash, ch);
             }
             free(buf);
         }
     }
     nvs_close(nvs);
 
-    nvs = 0;
-    if (nvs_open(NVS_NAMESPACE_LOCAL, NVS_READWRITE, &nvs) == ESP_OK) {
-        (void)nvs_erase_key(nvs, "wk_snap");
-        (void)nvs_erase_key(nvs, "wk_glyph");
-        (void)nvs_erase_key(nvs, "wk_cover");
-        (void)nvs_commit(nvs);
-        nvs_close(nvs);
-    }
-
+    /* Keep wk_snap / wk_glyph / wk_cover in NVS across power cycles so cold boots
+     * restore the last cover & page immediately, just like waking from sleep. */
     *out_snap = rec.snap;
+    out_snap->conn_state = MUSIC_CONN_CONNECTED;
+    out_snap->playing = false;
     out_snap->snapshot_ms = monotonic_ms();
     out_snap->timestamp_ms = 0;
     if (out_page) *out_page = (app_page_t)rec.page;
     if (out_queue_tab) *out_queue_tab = rec.on_queue_tab != 0;
-    ESP_LOGI(TAG, "Restored wake state: track=%s", out_snap->has_track ? "yes" : "no");
+    st->saved_snap_hash = compute_snap_hash(&rec.snap, (app_page_t)rec.page,
+                                            rec.on_queue_tab != 0);
+    ESP_LOGI(TAG, "Restored boot/wake state: track=%s page=%u",
+             out_snap->has_track ? "yes" : "no", (unsigned)rec.page);
     return true;
 }
 
@@ -812,13 +919,21 @@ static void start_native_network(host_state_t *st)
     }
     diag_boot();
     uint16_t auto_lock_s = 0;
+    uint8_t bright_pct = 100;
     nvs_handle_t app_nvs = 0;
     if (nvs_open(NVS_NAMESPACE_LOCAL, NVS_READONLY, &app_nvs) == ESP_OK) {
         (void)nvs_get_u16(app_nvs, "auto_lock_s", &auto_lock_s);
+        (void)nvs_get_u8(app_nvs, "bright_pct", &bright_pct);
         nvs_close(app_nvs);
     }
     app_game_set_auto_lock_seconds(st->game, auto_lock_s);
     st->auto_lock_saved = app_game_get_auto_lock_seconds(st->game);
+    app_game_set_brightness_percent(st->game, bright_pct);
+    st->brightness_saved = app_game_get_brightness_percent(st->game);
+    st->brightness_applied = 100u;
+    if (st->brightness_saved != 100u) {
+        apply_display_brightness(st, st->brightness_saved, false);
+    }
 
     music_snapshot_t restored_snap;
     app_page_t restored_page = APP_PAGE_COVER;
@@ -849,6 +964,8 @@ static void start_native_network(host_state_t *st)
         .asset_ctx = st,
         .state_cb = on_net_state_cb,
         .state_ctx = st,
+        .power_off_cb = on_net_power_off_cb,
+        .power_off_ctx = st,
     };
     if (music_net_create(&net_cfg, &st->net) == ESP_OK) {
         if (restored) {
@@ -1276,6 +1393,123 @@ static void render_toast_overlay(const app_game_snapshot_t *snap)
     }
 }
 
+static void draw_quick_meter_card(int x,
+                                  int y,
+                                  int w,
+                                  int h,
+                                  const char *label,
+                                  int value_pct,
+                                  bool available,
+                                  bool active,
+                                  bool is_brightness,
+                                  Color accent,
+                                  float alpha)
+{
+    const Color bg = color_mul_alpha(PX_SURFACE, alpha);
+    const Color border = color_mul_alpha(active ? accent : PX_BORDER, alpha);
+    const Color shadow = color_mul_alpha(PX_SHADOW, alpha);
+    DrawRectangle(x + 4, y + 4, w, h, shadow);
+    DrawRectangle(x, y, w, h, bg);
+    DrawRectangle(x, y, w, 2, border);
+    DrawRectangle(x, y + h - 2, w, 2, border);
+    DrawRectangle(x, y, 2, h, border);
+    DrawRectangle(x + w - 2, y, 2, h, border);
+    DrawRectangle(x + 2, y + 2, w - 4, 2,
+                  (Color){255, 255, 255, (uint8_t)(22.0f * alpha)});
+
+    const Color head_c = color_mul_alpha(
+        !available ? PX_MUTED : (active ? accent : PX_WHITE), alpha);
+    if (is_brightness) {
+        draw_px_sun(x + w / 2, y + 22, 2, head_c);
+    } else {
+        draw_px_speaker(x + w / 2 - 8, y + 15, 2, head_c);
+    }
+    int lw = measure_silk_str(label, 2);
+    draw_silk_str(label, x + (w - lw) / 2, y + 38, 2, head_c, false);
+
+    /* 20 crisp vertical segmented LED blocks (bottom-to-top fill) */
+    const int segs = 20;
+    const int bar_x = x + 16;
+    const int bar_y = y + 60;
+    const int bar_w = w - 32;
+    const int bar_h = 212;
+    DrawRectangle(bar_x, bar_y, bar_w, bar_h,
+                  (Color){10, 10, 20, (uint8_t)(235.0f * alpha)});
+    DrawRectangleLines(bar_x, bar_y, bar_w, bar_h,
+                       color_mul_alpha(active ? accent : PX_BORDER, alpha));
+
+    int clamped = value_pct < 0 ? 0 : (value_pct > 100 ? 100 : value_pct);
+    int lit = available ? ((clamped * segs + 50) / 100) : 0;
+    if (available && clamped > 0 && lit == 0) lit = 1;
+    if (lit > segs) lit = segs;
+
+    for (int i = 0; i < segs; ++i) {
+        /* i=0 is bottom segment, i=segs-1 is top segment */
+        int sy = bar_y + bar_h - 12 - i * 10;
+        Color sc;
+        if (i < lit) {
+            sc = (i == lit - 1 && active) ? PX_WHITE : accent;
+        } else {
+            sc = (Color){36, 38, 56, 200};
+        }
+        DrawRectangle(bar_x + 5, sy, bar_w - 10, 6, color_mul_alpha(sc, alpha));
+    }
+
+    char vbuf[12];
+    if (available) {
+        snprintf(vbuf, sizeof(vbuf), "%d%%", clamped);
+    } else {
+        snprintf(vbuf, sizeof(vbuf), "--%%");
+    }
+    int vw = measure_silk_str(vbuf, 2);
+    draw_silk_str(vbuf, x + (w - vw) / 2, y + h - 34, 2,
+                  color_mul_alpha(available ? PX_WHITE : PX_MUTED, alpha), false);
+}
+
+static void render_quick_adjust_overlay(const app_game_snapshot_t *snap)
+{
+    const float a = snap->quick_hud_alpha;
+    if (a <= 0.02f) return;
+
+    /* Subtle OLED scrim so vertical meters stand out on bright album covers */
+    DrawRectangle(0, 0, GAME_WIDTH, GAME_HEIGHT,
+                  (Color){6, 6, 12, (uint8_t)(124.0f * a)});
+
+    const bool vol_avail = snap->connected && snap->volume_percent >= 0;
+    const bool vol_active = (snap->quick_axis == APP_QUICK_VOLUME);
+    const bool bri_active = (snap->quick_axis == APP_QUICK_BRIGHTNESS);
+
+    draw_quick_meter_card(44, 72, 100, 326, "VOL",
+                          snap->volume_percent, vol_avail, vol_active,
+                          false, PX_ACCENT, a);
+    draw_quick_meter_card(336, 72, 100, 326, "BRI",
+                          (int)snap->brightness_percent, true, bri_active,
+                          true, PX_AMBER, a);
+
+    /* Bottom-center sharp pixel status/hint pill */
+    const int px = 114, py = 414, pw = 252, ph = 34;
+    const Color pill_border = color_mul_alpha(
+        vol_active ? PX_ACCENT : (bri_active ? PX_AMBER : PX_BORDER), a);
+    DrawRectangle(px + 3, py + 3, pw, ph, color_mul_alpha(PX_SHADOW, a));
+    DrawRectangle(px, py, pw, ph, color_mul_alpha(PX_SURFACE, a));
+    DrawRectangle(px, py, pw, 2, pill_border);
+    DrawRectangle(px, py + ph - 2, pw, 2, pill_border);
+    DrawRectangle(px, py, 2, ph, pill_border);
+    DrawRectangle(px + pw - 2, py, 2, ph, pill_border);
+
+    char hint[32];
+    if (vol_active && vol_avail) {
+        snprintf(hint, sizeof(hint), "VOLUME  %d%%", (int)snap->volume_percent);
+    } else if (bri_active) {
+        snprintf(hint, sizeof(hint), "BRIGHT  %u%%", (unsigned)snap->brightness_percent);
+    } else {
+        snprintf(hint, sizeof(hint), "L:VOL   R:BRI");
+    }
+    int hw = measure_silk_str(hint, 2);
+    Color hc = vol_active ? PX_ACCENT : (bri_active ? PX_AMBER : PX_WHITE);
+    draw_silk_str(hint, 240 - hw / 2, py + 10, 2, color_mul_alpha(hc, a), false);
+}
+
 /* --- Page 2: Sharp Pixel Dual-Tab Lyrics | Playlist Drawer --- */
 
 static void render_drawer_page(const host_state_t *st,
@@ -1517,6 +1751,7 @@ static void render_drawer_page(const host_state_t *st,
 
 #ifdef RAYLIB_LITE_GAME_NATIVE
 static void top_button_init(host_state_t *st);
+static void bottom_left_button_init(host_state_t *st);
 #endif
 
 static int initialize(void *value, const char *asset_root)
@@ -1544,7 +1779,10 @@ static int initialize(void *value, const char *asset_root)
 #ifdef RAYLIB_LITE_GAME_NATIVE
     st->lock = xSemaphoreCreateMutex();
     atomic_init(&st->state_dirty, false);
+    atomic_init(&st->wake_glyph_hash, 0u);
+    atomic_init(&st->wake_cover_hash, 0u);
     top_button_init(st);
+    bottom_left_button_init(st);
     start_native_network(st);
 #else
     app_game_load_demo_state(st->game);
@@ -1625,6 +1863,25 @@ static void top_button_init(host_state_t *st)
     st->top_button_ticks = 0;
 }
 
+static void bottom_left_button_init(host_state_t *st)
+{
+    const gpio_config_t cfg = {
+        .pin_bit_mask = BIT64(BOTTOM_LEFT_BUTTON_GPIO),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    esp_err_t err = gpio_config(&cfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Bottom-left button GPIO%d init failed: %s",
+                 (int)BOTTOM_LEFT_BUTTON_GPIO, esp_err_to_name(err));
+    }
+    st->bottom_left_held = (gpio_get_level(BOTTOM_LEFT_BUTTON_GPIO) == 0);
+    st->bottom_left_ticks = 0;
+    app_game_set_quick_modifier(st->game, st->bottom_left_held);
+}
+
 static esp_lcd_panel_handle_t top_button_display_panel(void)
 {
     dev_display_lcd_handles_t *lcd = NULL;
@@ -1633,6 +1890,26 @@ static esp_lcd_panel_handle_t top_button_display_panel(void)
         return NULL;
     }
     return lcd->panel_handle;
+}
+
+static void apply_display_brightness(host_state_t *st, uint8_t percent, bool flush_first)
+{
+    if (percent < 5u) percent = 5u;
+    if (percent > 100u) percent = 100u;
+    esp_lcd_panel_handle_t panel = top_button_display_panel();
+    if (!panel) return;
+    if (flush_first) {
+        /* Drain the in-flight QSPI strip transfer before issuing CO5300 cmd 0x51. */
+        (void)raylib_lite_raylib_port_flush(120);
+    }
+    esp_err_t err = esp_lcd_panel_co5300_set_brightness(panel, percent);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Set CO5300 brightness %u%% failed: %s",
+                 (unsigned)percent, esp_err_to_name(err));
+        return;
+    }
+    st->brightness_applied = percent;
+    st->last_brightness_apply_ms = (int64_t)monotonic_ms();
 }
 
 static void display_sleep(bool sleep)
@@ -1694,7 +1971,7 @@ static void enter_low_power_sleep(host_state_t *st)
         if (elapsed_us >= LIGHT_SLEEP_TO_DEEP_US) {
             ESP_LOGI(TAG, "Sleep exceeded 60s: escalating to deep sleep");
             diag_mark(6, 0, causes, (uint32_t)(elapsed_us / 1000ULL));
-            persist_wake_state(st);
+            persist_wake_state(st, true);
             diag_mark(7, 0, causes, 0);
             (void)rtc_gpio_init(TOP_BUTTON_GPIO);
             (void)rtc_gpio_set_direction(TOP_BUTTON_GPIO, RTC_GPIO_MODE_INPUT_ONLY);
@@ -1757,6 +2034,9 @@ static void enter_low_power_sleep(host_state_t *st)
     diag_mark(9, 0, causes, 0);
 
     display_sleep(false);
+    if (st->brightness_applied < 100u) {
+        apply_display_brightness(st, st->brightness_applied, false);
+    }
     if (st->net) {
         music_net_resume(st->net);
     }
@@ -1787,6 +2067,26 @@ static void poll_top_button(host_state_t *st)
         st->top_button_ticks = 0;
     }
 }
+
+static void poll_bottom_left_button(host_state_t *st)
+{
+    const bool raw_pressed = (gpio_get_level(BOTTOM_LEFT_BUTTON_GPIO) == 0);
+    if (raw_pressed != st->bottom_left_held) {
+        if (st->bottom_left_ticks < BOTTOM_LEFT_BUTTON_DEBOUNCE_FRAMES) {
+            st->bottom_left_ticks++;
+        }
+        if (st->bottom_left_ticks >= BOTTOM_LEFT_BUTTON_DEBOUNCE_FRAMES) {
+            st->bottom_left_held = raw_pressed;
+            st->bottom_left_ticks = 0;
+            app_game_set_quick_modifier(st->game, st->bottom_left_held);
+            ESP_LOGI(TAG, "Bottom-left button (GPIO%d) %s",
+                     (int)BOTTOM_LEFT_BUTTON_GPIO,
+                     st->bottom_left_held ? "held (quick vol/bri)" : "released");
+        }
+    } else {
+        st->bottom_left_ticks = 0;
+    }
+}
 #endif
 
 static void update(void *value)
@@ -1797,6 +2097,7 @@ static void update(void *value)
 #ifdef RAYLIB_LITE_GAME_NATIVE
     app_game_set_now_ms(st->game, monotonic_ms());
     poll_top_button(st);
+    poll_bottom_left_button(st);
 #endif
 
 #ifdef RAYLIB_LITE_GAME_NATIVE
@@ -1864,6 +2165,49 @@ after_assets:
         }
         st->auto_lock_saved = auto_s;
     }
+    uint8_t cur_bright = app_game_get_brightness_percent(st->game);
+    if (cur_bright != st->brightness_applied) {
+        const int64_t now_ms = (int64_t)monotonic_ms();
+        if (!st->bottom_left_held || (now_ms - st->last_brightness_apply_ms >= 50)) {
+            apply_display_brightness(st, cur_bright, true);
+        }
+    }
+    if (!st->bottom_left_held && cur_bright != st->brightness_saved) {
+        nvs_handle_t nvs = 0;
+        if (nvs_open(NVS_NAMESPACE_LOCAL, NVS_READWRITE, &nvs) == ESP_OK) {
+            if (nvs_set_u8(nvs, "bright_pct", cur_bright) == ESP_OK) {
+                (void)nvs_commit(nvs);
+            }
+            nvs_close(nvs);
+        }
+        st->brightness_saved = cur_bright;
+    }
+
+    /* Debounced persistence of last connected track/cover/page for instant cold-boot restore */
+    {
+        const app_game_snapshot_t ui = app_game_read(st->game);
+        const music_snapshot_t *m = app_game_music(st->game);
+        if (ui.connected && ui.has_track && m) {
+            const uint32_t snap_h = compute_snap_hash(m, ui.target_page, ui.on_queue_tab);
+            const uint32_t glyph_h = atomic_load(&st->wake_glyph_hash);
+            const uint32_t cover_h = atomic_load(&st->wake_cover_hash);
+            const bool dirty = (snap_h != st->saved_snap_hash) ||
+                               (glyph_h != 0u && glyph_h != st->saved_glyph_hash) ||
+                               (cover_h != 0u && cover_h != st->saved_cover_hash);
+            if (dirty) {
+                const int64_t now_ms = (int64_t)monotonic_ms();
+                if (st->persist_due_ms == 0) {
+                    st->persist_due_ms = now_ms + 1800;
+                } else if (now_ms >= st->persist_due_ms &&
+                           !ui.pointer_down && !st->bottom_left_held) {
+                    st->persist_due_ms = 0;
+                    persist_wake_state(st, false);
+                }
+            } else {
+                st->persist_due_ms = 0;
+            }
+        }
+    }
 #endif
 
     music_command_msg_t cmd;
@@ -1896,9 +2240,18 @@ static int render(void *value)
     const int cam = (int)roundf(snap.cam_y);
 
     if (!snap.connected) {
-        /* Disconnected QR gate precedes the whole UI; no page gestures until connected. */
+        /* Disconnected QR gate precedes the whole UI; quick brightness still works. */
         render_disconnected_page(st, 0);
+        render_quick_adjust_overlay(&snap);
         EndDrawing();
+#ifdef RAYLIB_LITE_GAME_NATIVE
+        static bool s_logged_first_frame = false;
+        if (!s_logged_first_frame) {
+            s_logged_first_frame = true;
+            ESP_LOGI(TAG, "BOOT_TIMING first_frame_ms=%lld (connected=0)",
+                     (long long)(esp_timer_get_time() / 1000LL));
+        }
+#endif
         return 0;
     }
 
@@ -1906,8 +2259,17 @@ static int render(void *value)
     render_cover_page(st, &snap, m, 480 - cam);
     render_drawer_page(st, &snap, m, 960 - cam);
     render_toast_overlay(&snap);
+    render_quick_adjust_overlay(&snap);
 
     EndDrawing();
+#ifdef RAYLIB_LITE_GAME_NATIVE
+    static bool s_logged_first_connected_frame = false;
+    if (!s_logged_first_connected_frame) {
+        s_logged_first_connected_frame = true;
+        ESP_LOGI(TAG, "BOOT_TIMING first_connected_frame_ms=%lld",
+                 (long long)(esp_timer_get_time() / 1000LL));
+    }
+#endif
     return 0;
 }
 
