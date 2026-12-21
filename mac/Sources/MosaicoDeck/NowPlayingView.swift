@@ -134,6 +134,102 @@ private struct HoverSoftButton: View {
     }
 }
 
+private enum AudioSourceOption: String, CaseIterable, Identifiable {
+    case auto
+    case netease
+    case bodian
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: return "自动"
+        case .netease: return "网易云音乐"
+        case .bodian: return "波点音乐"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .auto: return "Auto · 自动识别"
+        case .netease: return "NetEase"
+        case .bodian: return "Bodian"
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .auto: return "sparkles"
+        case .netease: return "music.note"
+        case .bodian: return "waveform"
+        }
+    }
+
+    var accentColor: Color {
+        switch self {
+        case .auto: return Theme.accent
+        case .netease: return Color(hex: "#E83B3B")
+        case .bodian: return Color(hex: "#F59E0B")
+        }
+    }
+}
+
+private struct SourceOptionRow: View {
+    let option: AudioSourceOption
+    let selected: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(option.accentColor.opacity(selected ? 0.22 : 0.14))
+                    Image(systemName: option.iconName)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(option.accentColor)
+                }
+                .frame(width: 22, height: 22)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(option.title)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Theme.foreground)
+                        .lineLimit(1)
+                    Text(option.subtitle)
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(Theme.mutedForeground)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 6)
+
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(Theme.accent)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(selected ? Theme.secondary.opacity(0.26) : (hovering ? Theme.cardHi : Color.clear))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(selected ? Theme.accent.opacity(0.45) : Color.clear, lineWidth: 1)
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .accessibilityLabel("\(option.title) \(option.subtitle)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
 struct NowPlayingView: View {
     @ObservedObject var state: AppState
     let onQuit: () -> Void
@@ -158,7 +254,34 @@ struct NowPlayingView: View {
     }()
     @State private var volumeValue: Double = 50
     @State private var volumeDragging: Bool = false
+    @State private var sourceMenuExpanded: Bool = false
+    @State private var sourceTriggerHovering: Bool = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var selectedSourceOption: AudioSourceOption {
+        AudioSourceOption(rawValue: state.sourceMode) ?? .auto
+    }
+
+    private var sourceTriggerTitle: String {
+        switch selectedSourceOption {
+        case .auto:
+            return state.sourceName.isEmpty ? "自动" : "自动 · \(state.sourceName)"
+        case .netease:
+            return "网易云音乐"
+        case .bodian:
+            return "波点音乐"
+        }
+    }
+
+    private func setSourceMenuExpanded(_ expanded: Bool) {
+        if reduceMotion {
+            sourceMenuExpanded = expanded
+        } else {
+            withAnimation(.easeOut(duration: 0.16)) {
+                sourceMenuExpanded = expanded
+            }
+        }
+    }
 
     private func formatTime(_ ms: Int) -> String {
         let total = max(0, ms / 1000)
@@ -189,6 +312,21 @@ struct NowPlayingView: View {
         }
         .padding(16)
         .frame(width: 344)
+        .overlay(alignment: .topLeading) {
+            if sourceMenuExpanded {
+                ZStack(alignment: .topLeading) {
+                    Color.black.opacity(0.001)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            setSourceMenuExpanded(false)
+                        }
+                    sourceDropdownMenu
+                        .padding(.leading, 66)
+                        .padding(.top, 60)
+                        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topLeading)))
+                }
+            }
+        }
         .background(
             ZStack {
                 LinearGradient(colors: [Theme.background, Theme.backgroundDeep], startPoint: .top, endPoint: .bottom)
@@ -196,6 +334,36 @@ struct NowPlayingView: View {
             }
         )
         .preferredColorScheme(.dark)
+        .onReceive(NotificationCenter.default.publisher(for: AppState.panelDidHideNotification)) { _ in
+            if sourceMenuExpanded {
+                sourceMenuExpanded = false
+            }
+        }
+    }
+
+    private var sourceDropdownMenu: some View {
+        VStack(spacing: 3) {
+            ForEach(AudioSourceOption.allCases) { option in
+                SourceOptionRow(
+                    option: option,
+                    selected: selectedSourceOption == option
+                ) {
+                    state.setSource(option.rawValue)
+                    setSourceMenuExpanded(false)
+                }
+            }
+        }
+        .padding(5)
+        .frame(width: 178)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(hex: "#19192F"))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Theme.border.opacity(0.95), lineWidth: 1)
+                )
+        )
+        .shadow(color: Color.black.opacity(0.55), radius: 14, x: 0, y: 8)
     }
 
     private var header: some View {
@@ -216,13 +384,43 @@ struct NowPlayingView: View {
             }
             .frame(width: 40, height: 40)
             .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text("Mosaico Deck").font(.system(size: 14, weight: .bold))
                     .foregroundStyle(Theme.foreground)
-                Text(state.sourceName).font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(Theme.mutedForeground)
+                    .lineLimit(1)
+                Button {
+                    setSourceMenuExpanded(!sourceMenuExpanded)
+                } label: {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(selectedSourceOption.accentColor)
+                            .frame(width: 5, height: 5)
+                        Text(sourceTriggerTitle)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(sourceMenuExpanded || sourceTriggerHovering ? Theme.foreground : Theme.mutedForeground)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(sourceMenuExpanded || sourceTriggerHovering ? Theme.foreground.opacity(0.9) : Theme.mutedForeground.opacity(0.8))
+                            .rotationEffect(.degrees(sourceMenuExpanded ? 180 : 0))
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(sourceMenuExpanded ? Theme.cardHi : (sourceTriggerHovering ? Theme.cardHi.opacity(0.9) : Theme.card.opacity(0.85)))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(sourceMenuExpanded ? Theme.accent.opacity(0.65) : Theme.border.opacity(sourceTriggerHovering ? 0.9 : 0.6), lineWidth: 1)
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .onHover { sourceTriggerHovering = $0 }
+                .accessibilityLabel("音频源")
+                .accessibilityValue(sourceTriggerTitle)
             }
-            Spacer()
+            Spacer(minLength: 6)
             HStack(spacing: 5) {
                 Circle().fill(Color(nsColor: state.connectionStatus.dotColor))
                     .frame(width: 8, height: 8)
@@ -232,6 +430,7 @@ struct NowPlayingView: View {
                     .foregroundStyle(Theme.foreground.opacity(0.9))
                     .lineLimit(1)
             }
+            .fixedSize()
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
             .background(Capsule().fill(Theme.card).overlay(Capsule().stroke(Theme.border.opacity(0.7), lineWidth: 1)))

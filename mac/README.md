@@ -26,7 +26,7 @@ The app runs as a menu bar accessory (`LSUIElement`), advertises itself on Bonjo
   - orange: pairing approval pending
   - red: server/listener error
 
-Supports **Auto / NetEase Cloud Music / 波点音乐 (Bodian Music)** source selection from the Mosaico device settings (the desktop panel keeps control focused on playback and device connection).
+Supports **Auto / NetEase Cloud Music / 波点音乐 (Bodian Music)** source selection from both the macOS menu bar panel header and the Mosaico device settings.
 
 - NetEase: playback state/queue/lyrics/artwork are read from the local NetEase desktop client; track selection uses `orpheus://` direct-play with a media-key fallback.
 - 波点音乐: playback state, current song, queue, cover and lyrics are read from the local client's cache/log (`songDB.db`, `bdlog`, `artwork_cache`, Kuwo lyric API); playback controls target the client directly through MediaRemote app commands (with media-key fallback). Since Bodian has no direct-play URL scheme, the Mosaico playlist tab is hidden while it is the active source.

@@ -189,6 +189,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.orderOut(nil)
         panelShown = false
         removeClickMonitors()
+        NotificationCenter.default.post(name: AppState.panelDidHideNotification, object: nil)
     }
 
     private func installClickMonitors() {

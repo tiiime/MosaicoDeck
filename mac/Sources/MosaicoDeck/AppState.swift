@@ -41,6 +41,8 @@ struct PendingPairInfo: Identifiable {
 }
 
 final class AppState: ObservableObject {
+    static let panelDidHideNotification = Notification.Name("MosaicoDeckPanelDidHide")
+
     @Published var title: String = ""
     @Published var artist: String = ""
     @Published var album: String = ""
@@ -76,6 +78,8 @@ final class AppState: ObservableObject {
         pairedDeviceID = defaults.string(forKey: "pairedDeviceID") ?? ""
         pairedToken = defaults.string(forKey: "pairedToken") ?? ""
         pairedDeviceName = defaults.string(forKey: "pairedDeviceName")
+        let savedSource = defaults.string(forKey: "sourceMode") ?? "auto"
+        sourceMode = ["auto", "netease", "bodian"].contains(savedSource) ? savedSource : "auto"
         refreshLaunchAtLoginStatus()
     }
 
@@ -308,6 +312,7 @@ final class AppState: ObservableObject {
     func setSource(_ mode: String) {
         guard ["auto", "netease", "bodian"].contains(mode) else { return }
         sourceMode = mode
+        defaults.set(mode, forKey: "sourceMode")
         core?.command("set_source", payload: ["source": mode])
     }
 
