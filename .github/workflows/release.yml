@@ -1,0 +1,321 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (for example 1.1.0)'
+        required: true
+        default: '1.1.0'
+      build_macos:
+        description: 'Build macOS universal DMG'
+        required: false
+        type: boolean
+        default: true
+      build_firmware:
+        description: 'Build Mosaico ESP32-S31 .irisfw firmware bundle'
+        required: false
+        type: boolean
+        default: true
+      publish_release:
+        description: 'Upload build artifacts to GitHub Release'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  IDF_COMMIT: 7b9cc1ac79f865983f59bb8ff3ff43eb74ff1dbe
+  MOSAICO_VIBE_COMMIT: 9c647e224a7afd3c61de50a2c947eb2331ea1395
+
+jobs:
+  resolve-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            TAG="${GITHUB_REF_NAME}"
+          else
+            VERSION="${{ inputs.version }}"
+            TAG="v${VERSION}"
+          fi
+          if [[ -z "${VERSION}" ]]; then
+            echo "Version is empty" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+  build-macos:
+    needs: resolve-version
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_macos }}
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build app bundle (universal)
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd mac
+          UNIVERSAL=1 ./scripts/build_app.sh
+          APP="build/MosaicoDeck.app"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION}" "$APP/Contents/Info.plist"
+          codesign --force --deep --sign - "$APP"
+          lipo -info "$APP/Contents/MacOS/MosaicoDeck"
+
+      - name: Package DMG
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd mac
+          APP="build/MosaicoDeck.app"
+          STAGE="build/dmg"
+          DMG="build/MosaicoDeck-${VERSION}.dmg"
+          rm -rf "$STAGE" "$DMG" "${DMG}.sha256"
+          mkdir -p "$STAGE"
+          cp -R "$APP" "$STAGE/MosaicoDeck.app"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "MosaicoDeck ${VERSION}" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+          (cd build && shasum -a 256 "MosaicoDeck-${VERSION}.dmg" > "MosaicoDeck-${VERSION}.dmg.sha256")
+          ls -lh "$DMG" "${DMG}.sha256"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MosaicoDeck-${{ needs.resolve-version.outputs.version }}-macOS
+          path: |
+            mac/build/MosaicoDeck-${{ needs.resolve-version.outputs.version }}.dmg
+            mac/build/MosaicoDeck-${{ needs.resolve-version.outputs.version }}.dmg.sha256
+
+  build-firmware:
+    needs: resolve-version
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_firmware }}
+    runs-on: ubuntu-latest
+    env:
+      IDF_PATH: /home/runner/esp-idf
+      IDF_TOOLS_PATH: /home/runner/.espressif
+      MOSAICO_WORKSPACE_ROOT: /home/runner/esp-mosaico-vibe
+    steps:
+      - name: Checkout MosaicoDeck
+        uses: actions/checkout@v4
+
+      - name: Install ESP-IDF Linux prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git wget flex bison gperf python3 python3-pip python3-venv \
+            cmake ninja-build ccache libffi-dev libssl-dev dfu-util libusb-1.0-0
+
+      - name: Detect system Python version
+        id: pyver
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYVER="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")')"
+          echo "version=${PYVER}" >> "$GITHUB_OUTPUT"
+          echo "System Python: ${PYVER}"
+
+      - name: Cache ESP-IDF source checkout
+        id: cache-idf-src
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.IDF_PATH }}
+          key: esp-idf-src-${{ runner.os }}-${{ env.IDF_COMMIT }}
+
+      - name: Cache ESP-IDF tools and Python env
+        id: cache-idf-tools
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.IDF_TOOLS_PATH }}
+          key: esp-idf-tools-${{ runner.os }}-${{ env.IDF_COMMIT }}-py${{ steps.pyver.outputs.version }}
+
+      - name: Cache Mosaico toolchains and components
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.MOSAICO_WORKSPACE_ROOT }}/.codex-runs/mosaico/toolchains
+            /home/runner/.local/state/esp-mosaico
+            mosaico/managed_components
+          key: mosaico-deps-${{ runner.os }}-${{ env.MOSAICO_VIBE_COMMIT }}-${{ hashFiles('mosaico/main/idf_component.yml') }}-py${{ steps.pyver.outputs.version }}
+          restore-keys: |
+            mosaico-deps-${{ runner.os }}-${{ env.MOSAICO_VIBE_COMMIT }}-
+
+      - name: Checkout esp-mosaico-vibe workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$MOSAICO_WORKSPACE_ROOT"
+          cd "$MOSAICO_WORKSPACE_ROOT"
+          if [[ ! -d .git ]]; then
+            git init
+            git remote add origin https://github.com/esp-mosaico/esp-mosaico-vibe.git
+          fi
+          git fetch --depth 1 origin "$MOSAICO_VIBE_COMMIT"
+          git checkout --force FETCH_HEAD
+          git submodule sync --recursive
+          git submodule update --init --depth 1 submodule/esp-mosaico-utils submodule/esp-mosaico-bsp || \
+            git submodule update --init submodule/esp-mosaico-utils submodule/esp-mosaico-bsp
+          git rev-parse HEAD
+          git submodule status
+
+      - name: Checkout pinned ESP-IDF
+        if: steps.cache-idf-src.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "$IDF_PATH"
+          mkdir -p "$IDF_PATH"
+          cd "$IDF_PATH"
+          git init
+          git remote add origin https://github.com/espressif/esp-idf.git
+          git fetch --depth 1 origin "$IDF_COMMIT"
+          git checkout --force FETCH_HEAD
+          git submodule update --init --recursive --depth 1 --jobs 8 || \
+            git submodule update --init --recursive --jobs 8
+          git rev-parse HEAD
+
+      - name: Install ESP-IDF esp32s31 toolchain
+        if: steps.cache-idf-tools.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$IDF_PATH/install.sh" esp32s31
+
+      - name: Prepare Raylib Lite toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$MOSAICO_WORKSPACE_ROOT"
+          python3 mosaico.py game prepare
+
+      - name: Build Mosaico firmware and .irisfw bundle
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          MOSAICO_DECK_VERSION: ${{ needs.resolve-version.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$MOSAICO_WORKSPACE_ROOT"
+          if ! python3 mosaico.py game build --project "$GITHUB_WORKSPACE/mosaico"; then
+            echo "=== Build failed; showing recent build logs ===" >&2
+            find "$MOSAICO_WORKSPACE_ROOT/.codex-runs" -name "clean.log" -o -name "raw.log" | sort | tail -n 2 | while read -r logf; do
+              echo "--- ${logf} ---" >&2
+              tail -n 120 "$logf" >&2 || true
+            done
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          vibe = Path(os.environ["MOSAICO_WORKSPACE_ROOT"])
+          sys.path.insert(0, str(vibe / "submodule/esp-mosaico-utils/mosaico-tools/tools"))
+
+          from mosaico_cli.gateway import ensure_iris_tools
+          from mosaico_cli.runtime import RunContext, resolve_idf_path, run_idf_target
+          from mosaico_cli.workspace import load_workspace
+
+          ws = load_workspace(vibe / "submodule/esp-mosaico-utils/mosaico-tools", start=vibe)
+          ctx = RunContext(ws, "ci-system-update-bundle", verbose=True)
+          iris_python, _ = ensure_iris_tools(ctx)
+          project = Path(os.environ["GITHUB_WORKSPACE"]) / "mosaico"
+          run_idf_target(
+              ctx,
+              idf_path=resolve_idf_path(ws, project),
+              project=project,
+              build_dir=project / "build",
+              target="system-update-bundle",
+              definitions={"ESP_IRIS_PYTHON": str(iris_python)},
+              timeout=900,
+          )
+          PY
+
+      - name: Stage firmware release artifact
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC="mosaico/build/mosaico_deck-system-update.irisfw"
+          MANIFEST="mosaico/build/system-update/manifest.json"
+          OUT_DIR="dist"
+          OUT_FILE="${OUT_DIR}/MosaicoDeck-${VERSION}.irisfw"
+          mkdir -p "$OUT_DIR"
+          test -s "$SRC"
+          cp "$SRC" "$OUT_FILE"
+          (cd "$OUT_DIR" && sha256sum "MosaicoDeck-${VERSION}.irisfw" > "MosaicoDeck-${VERSION}.irisfw.sha256")
+          echo "=== System Update Manifest ==="
+          cat "$MANIFEST"
+          echo "=== Built Artifacts ==="
+          ls -lh "$OUT_FILE" "${OUT_FILE}.sha256"
+          cat "${OUT_FILE}.sha256"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MosaicoDeck-${{ needs.resolve-version.outputs.version }}-firmware
+          path: |
+            dist/MosaicoDeck-${{ needs.resolve-version.outputs.version }}.irisfw
+            dist/MosaicoDeck-${{ needs.resolve-version.outputs.version }}.irisfw.sha256
+
+  publish-release:
+    needs: [resolve-version, build-macos, build-firmware]
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.resolve-version.result == 'success' &&
+      needs.build-macos.result != 'failure' &&
+      needs.build-macos.result != 'cancelled' &&
+      needs.build-firmware.result != 'failure' &&
+      needs.build-firmware.result != 'cancelled' &&
+      (needs.build-macos.result == 'success' || needs.build-firmware.result == 'success') &&
+      (github.event_name != 'workflow_dispatch' || inputs.publish_release)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          TAG: ${{ needs.resolve-version.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh release-assets/
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "MosaicoDeck ${VERSION}" \
+              --notes "MosaicoDeck ${VERSION} release (macOS universal DMG + ESP-Mosaico .irisfw firmware bundle)."
+          fi
