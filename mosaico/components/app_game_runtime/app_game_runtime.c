@@ -73,17 +73,47 @@ static int64_t s_last_diag_log_ms;
 #define WAKE_GLYPH_MAX_BYTES 16000U
 #define WAKE_COVER_MAX_BYTES 22000U
 #define WAKE_SNAPSHOT_MAGIC 0x57414B45u
-#define WAKE_SNAPSHOT_VERSION 2u
+#define WAKE_SNAPSHOT_VERSION 4u
 
 typedef struct {
     uint32_t magic;
     uint16_t version;
     uint8_t page;
-    uint8_t on_queue_tab;
+    uint8_t drawer_tab;
     uint32_t reserved;
     music_snapshot_t snap;
 } wake_snapshot_record_t;
 #endif
+
+#define WALL_TILE_COUNT 9
+#define WALL_FLIP_DURATION_S 0.56f
+#define WALL_HERO_DURATION_S 0.34f
+
+typedef struct {
+    music_rgb565_tex_t cur_buf;
+    raylib_lite_renderer_texture_t cur_tex;
+    bool has_cur;
+    int16_t cur_queue_idx;
+    char cur_hash[MUSIC_STR_HASH_MAX];
+
+    music_rgb565_tex_t next_buf;
+    raylib_lite_renderer_texture_t next_tex;
+    bool has_next;
+    int16_t next_queue_idx;
+    char next_hash[MUSIC_STR_HASH_MAX];
+
+    bool flipping;
+    bool swapped_mid;
+    uint8_t flip_mode; /* 0 = horizontal 3D flip, 1 = vertical 3D flip */
+    float flip_t;      /* 0.0 .. 1.0 */
+} wall_tile_t;
+
+typedef struct {
+    music_rgb565_tex_t decoded;
+    int16_t queue_idx;
+    char hash[MUSIC_STR_HASH_MAX];
+    bool ready;
+} pending_wall_tile_t;
 
 /* --- UI/UX Pro Max: Dark Mode (OLED) + Pixel Art Palette (Zero Rounded Corners) --- */
 #define PX_BG           ((Color){9, 9, 16, 255})       /* True OLED dark indigo-black */
@@ -110,6 +140,13 @@ typedef struct {
     raylib_lite_renderer_texture_t cover_tex;
     bool has_cover_tex;
 
+    /* 3x3 Album Cover Wall textures & 3D flip + Hero zoom animation state */
+    wall_tile_t wall_tiles[WALL_TILE_COUNT];
+    uint32_t wall_flip_seq;
+    bool wall_hero_active;
+    uint8_t wall_hero_slot;
+    float wall_hero_t;
+
     /* Pending handoff from background asset task (native ESP32) */
     music_rgb565_tex_t pending_cover;
     bool pending_cover_ready;
@@ -118,6 +155,7 @@ typedef struct {
     bool pending_glyph_ready;
 
 #ifdef RAYLIB_LITE_GAME_NATIVE
+    pending_wall_tile_t pending_wall[WALL_TILE_COUNT];
     music_net_handle_t net;
     SemaphoreHandle_t lock;
     music_snapshot_t net_snap;
@@ -136,6 +174,7 @@ typedef struct {
     size_t wake_cover_size;
     atomic_uint_least32_t wake_glyph_hash;
     atomic_uint_least32_t wake_cover_hash;
+    atomic_int_least64_t hero_skip_preview_until_ms;
     uint32_t saved_snap_hash;
     uint32_t saved_glyph_hash;
     uint32_t saved_cover_hash;
@@ -572,12 +611,12 @@ static uint32_t fnv1a_bytes(const void *data, size_t len)
     return h ? h : 1u;
 }
 
-static uint32_t compute_snap_hash(const music_snapshot_t *snap, app_page_t page, bool on_queue_tab)
+static uint32_t compute_snap_hash(const music_snapshot_t *snap, app_page_t page, app_drawer_tab_t drawer_tab)
 {
     uint32_t h = 2166136261u;
     const uint8_t meta[4] = {
         (uint8_t)page,
-        on_queue_tab ? 1u : 0u,
+        (uint8_t)drawer_tab,
         snap && snap->has_track ? 1u : 0u,
         snap && snap->hide_queue ? 1u : 0u,
     };
@@ -647,6 +686,16 @@ static void on_net_asset_cb(music_asset_kind_t kind, const void *data, size_t si
     if (!data || size == 0) {
         return;
     }
+    /* After a Cover Wall Hero zoom, st->cover_tex already holds the crisp 160x160 tile;
+     * skip lower-res 120x120 preview so it upgrades straight to 480x480 HD without dipping. */
+    if (kind == MUSIC_ASSET_COVER_PREVIEW) {
+        int64_t skip_until = atomic_load(&st->hero_skip_preview_until_ms);
+        if (skip_until > 0 && (int64_t)monotonic_ms() < skip_until) {
+            return;
+        }
+    } else if (kind == MUSIC_ASSET_COVER_HD) {
+        atomic_store(&st->hero_skip_preview_until_ms, 0);
+    }
     music_rgb565_tex_t decoded = {0};
     if (music_jpeg_decode_rgb565((const uint8_t *)data, size, &decoded) != ESP_OK) {
         return;
@@ -675,6 +724,39 @@ static void on_net_asset_cb(music_asset_kind_t kind, const void *data, size_t si
         music_rgb565_free(&decoded);
     }
     free(wake_copy);
+}
+
+static void on_net_wall_tile_cb(uint8_t slot,
+                                int16_t queue_index,
+                                const char *hash,
+                                const void *jpeg_data,
+                                size_t jpeg_size,
+                                void *ctx)
+{
+    host_state_t *st = ctx;
+    if (!st || !st->lock || slot >= WALL_TILE_COUNT || !jpeg_data || jpeg_size == 0) {
+        return;
+    }
+    music_rgb565_tex_t decoded = {0};
+    if (music_jpeg_decode_rgb565((const uint8_t *)jpeg_data, jpeg_size, &decoded) != ESP_OK) {
+        return;
+    }
+    if (xSemaphoreTake(st->lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+        if (st->pending_wall[slot].ready) {
+            music_rgb565_free(&st->pending_wall[slot].decoded);
+        }
+        st->pending_wall[slot].decoded = decoded;
+        st->pending_wall[slot].queue_idx = queue_index;
+        if (hash && hash[0]) {
+            snprintf(st->pending_wall[slot].hash, MUSIC_STR_HASH_MAX, "%s", hash);
+        } else {
+            st->pending_wall[slot].hash[0] = '\0';
+        }
+        st->pending_wall[slot].ready = true;
+        xSemaphoreGive(st->lock);
+    } else {
+        music_rgb565_free(&decoded);
+    }
 }
 
 static void swap_cover_texture(host_state_t *st, music_rgb565_tex_t *next);
@@ -756,7 +838,7 @@ static void persist_wake_state(host_state_t *st, bool force_snap)
     snap.snapshot_ms = now;
 
     const app_game_snapshot_t ui = app_game_read(st->game);
-    const uint32_t snap_h = compute_snap_hash(&snap, ui.target_page, ui.on_queue_tab);
+    const uint32_t snap_h = compute_snap_hash(&snap, ui.target_page, ui.drawer_tab);
     const uint32_t glyph_h = atomic_load(&st->wake_glyph_hash);
     const uint32_t cover_h = atomic_load(&st->wake_cover_hash);
 
@@ -782,7 +864,7 @@ static void persist_wake_state(host_state_t *st, bool force_snap)
             .magic = WAKE_SNAPSHOT_MAGIC,
             .version = WAKE_SNAPSHOT_VERSION,
             .page = (uint8_t)ui.target_page,
-            .on_queue_tab = ui.on_queue_tab ? 1u : 0u,
+            .drawer_tab = (uint8_t)ui.drawer_tab,
             .reserved = 0,
             .snap = snap,
         };
@@ -840,7 +922,7 @@ static void on_net_power_off_cb(void *ctx)
 }
 
 static bool restore_wake_state(host_state_t *st, music_snapshot_t *out_snap,
-                               app_page_t *out_page, bool *out_queue_tab)
+                               app_page_t *out_page, app_drawer_tab_t *out_drawer_tab)
 {
     nvs_handle_t nvs = 0;
     if (nvs_open(NVS_NAMESPACE_LOCAL, NVS_READONLY, &nvs) != ESP_OK) {
@@ -898,11 +980,11 @@ static bool restore_wake_state(host_state_t *st, music_snapshot_t *out_snap,
     out_snap->snapshot_ms = monotonic_ms();
     out_snap->timestamp_ms = 0;
     if (out_page) *out_page = (app_page_t)rec.page;
-    if (out_queue_tab) *out_queue_tab = rec.on_queue_tab != 0;
+    if (out_drawer_tab) *out_drawer_tab = (app_drawer_tab_t)rec.drawer_tab;
     st->saved_snap_hash = compute_snap_hash(&rec.snap, (app_page_t)rec.page,
-                                            rec.on_queue_tab != 0);
-    ESP_LOGI(TAG, "Restored boot/wake state: track=%s page=%u",
-             out_snap->has_track ? "yes" : "no", (unsigned)rec.page);
+                                            (app_drawer_tab_t)rec.drawer_tab);
+    ESP_LOGI(TAG, "Restored boot/wake state: track=%s page=%u tab=%u",
+             out_snap->has_track ? "yes" : "no", (unsigned)rec.page, (unsigned)rec.drawer_tab);
     return true;
 }
 
@@ -937,12 +1019,12 @@ static void start_native_network(host_state_t *st)
 
     music_snapshot_t restored_snap;
     app_page_t restored_page = APP_PAGE_COVER;
-    bool restored_queue_tab = false;
+    app_drawer_tab_t restored_drawer_tab = APP_DRAWER_LYRICS;
     const int64_t restore_start_us = esp_timer_get_time();
-    const bool restored = restore_wake_state(st, &restored_snap, &restored_page, &restored_queue_tab);
+    const bool restored = restore_wake_state(st, &restored_snap, &restored_page, &restored_drawer_tab);
     if (restored) {
         app_game_set_music(st->game, &restored_snap, monotonic_ms());
-        app_game_restore_page(st->game, restored_page, restored_queue_tab);
+        app_game_restore_page(st->game, restored_page, restored_drawer_tab);
     }
     diag_mark(101, 0, 0, (uint32_t)((esp_timer_get_time() - restore_start_us) / 1000LL));
 
@@ -966,6 +1048,8 @@ static void start_native_network(host_state_t *st)
         .state_ctx = st,
         .power_off_cb = on_net_power_off_cb,
         .power_off_ctx = st,
+        .wall_tile_cb = on_net_wall_tile_cb,
+        .wall_tile_ctx = st,
     };
     if (music_net_create(&net_cfg, &st->net) == ESP_OK) {
         if (restored) {
@@ -991,6 +1075,194 @@ static void swap_cover_texture(host_state_t *st, music_rgb565_tex_t *next)
         st->cover_tex = raylib_lite_renderer_register_rgb565(
             st->cover_buf.pixels, st->cover_buf.width, st->cover_buf.height);
         st->has_cover_tex = (st->cover_tex.id != 0u);
+    }
+}
+
+static bool clone_rgb565_tex(const music_rgb565_tex_t *src, music_rgb565_tex_t *dst)
+{
+    if (!src || !dst || !src->pixels || src->width == 0 || src->height == 0) {
+        return false;
+    }
+    size_t bytes = (size_t)src->width * (size_t)src->height * sizeof(uint16_t);
+#ifdef RAYLIB_LITE_GAME_NATIVE
+    uint16_t *copy = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+    uint16_t *copy = malloc(bytes);
+#endif
+    if (!copy) {
+        return false;
+    }
+    memcpy(copy, src->pixels, bytes);
+    dst->pixels = copy;
+    dst->width = src->width;
+    dst->height = src->height;
+    return true;
+}
+
+static void wall_start_hero(host_state_t *st, uint8_t slot)
+{
+    if (!st || slot >= WALL_TILE_COUNT) {
+        return;
+    }
+    wall_tile_t *tile = &st->wall_tiles[slot];
+    /* If the user tapped a tile mid-flip, freeze it on its visible cur_buf/cur_hash
+     * and discard any queued next_buf so visual and wall_play stay 100% locked together. */
+    if (tile->flipping) {
+        tile->flipping = false;
+        tile->flip_t = 0.0f;
+        tile->swapped_mid = false;
+        if (tile->has_next) {
+            raylib_lite_renderer_unload_texture(tile->next_tex);
+            tile->next_tex = (raylib_lite_renderer_texture_t){0};
+            tile->has_next = false;
+        }
+        music_rgb565_free(&tile->next_buf);
+        tile->next_hash[0] = '\0';
+    }
+    if (!tile->has_cur || !tile->cur_buf.pixels) {
+        app_game_enter_cover_from_hero(st->game);
+        return;
+    }
+
+    const music_snapshot_t *cur_m = app_game_music(st->game);
+    const bool same_cover =
+        (cur_m && cur_m->wall_hash[0] && tile->cur_hash[0] &&
+         strcmp(tile->cur_hash, cur_m->wall_hash) == 0 && st->has_cover_tex);
+
+    if (!same_cover) {
+        music_rgb565_tex_t cloned = {0};
+        if (clone_rgb565_tex(&tile->cur_buf, &cloned)) {
+#ifdef RAYLIB_LITE_GAME_NATIVE
+            if (st->lock && xSemaphoreTake(st->lock, pdMS_TO_TICKS(30)) == pdTRUE) {
+                if (st->pending_cover_ready) {
+                    music_rgb565_free(&st->pending_cover);
+                    st->pending_cover_ready = false;
+                }
+                xSemaphoreGive(st->lock);
+            }
+            atomic_store(&st->hero_skip_preview_until_ms, (int64_t)monotonic_ms() + 3500LL);
+#endif
+            swap_cover_texture(st, &cloned);
+        }
+    }
+
+    if (!st->has_cover_tex) {
+        app_game_enter_cover_from_hero(st->game);
+        return;
+    }
+
+    st->wall_hero_active = true;
+    st->wall_hero_slot = slot;
+    st->wall_hero_t = 0.0f;
+}
+
+static void wall_accept_tile(host_state_t *st,
+                             uint8_t slot,
+                             music_rgb565_tex_t *incoming,
+                             const char *hash,
+                             int16_t queue_idx)
+{
+    if (!st || !incoming || slot >= WALL_TILE_COUNT) {
+        if (incoming) music_rgb565_free(incoming);
+        return;
+    }
+    if (!incoming->pixels || incoming->width == 0 || incoming->height == 0) {
+        music_rgb565_free(incoming);
+        return;
+    }
+    wall_tile_t *tile = &st->wall_tiles[slot];
+    raylib_lite_renderer_texture_t reg = raylib_lite_renderer_register_rgb565(
+        incoming->pixels, incoming->width, incoming->height);
+    if (reg.id == 0u) {
+        music_rgb565_free(incoming);
+        return;
+    }
+
+    if (!tile->has_cur) {
+        tile->cur_buf = *incoming;
+        memset(incoming, 0, sizeof(*incoming));
+        tile->cur_tex = reg;
+        tile->has_cur = true;
+        tile->cur_queue_idx = queue_idx;
+        snprintf(tile->cur_hash, sizeof(tile->cur_hash), "%s", hash ? hash : "");
+        tile->flipping = true;
+        tile->swapped_mid = true;
+        tile->flip_mode = (uint8_t)(slot & 1u);
+        tile->flip_t = 0.50f; /* Flip-in from edge-on */
+        app_game_set_wall_slot(st->game, slot, tile->cur_hash, queue_idx);
+        return;
+    }
+
+    if (tile->has_next) {
+        raylib_lite_renderer_unload_texture(tile->next_tex);
+        tile->has_next = false;
+    }
+    music_rgb565_free(&tile->next_buf);
+    tile->next_buf = *incoming;
+    memset(incoming, 0, sizeof(*incoming));
+    tile->next_tex = reg;
+    tile->has_next = true;
+    tile->next_queue_idx = queue_idx;
+    snprintf(tile->next_hash, sizeof(tile->next_hash), "%s", hash ? hash : "");
+    tile->flipping = true;
+    tile->swapped_mid = false;
+    tile->flip_mode = (uint8_t)((st->wall_flip_seq++ + slot) & 1u);
+    tile->flip_t = 0.0f;
+}
+
+static void wall_tick_animations(host_state_t *st, float dt)
+{
+    for (uint8_t s = 0; s < WALL_TILE_COUNT; ++s) {
+        wall_tile_t *tile = &st->wall_tiles[s];
+        if (!tile->flipping) continue;
+        tile->flip_t += dt / WALL_FLIP_DURATION_S;
+        if (!tile->swapped_mid && tile->flip_t >= 0.5f) {
+            tile->swapped_mid = true;
+            if (tile->has_next) {
+                if (tile->has_cur) {
+                    raylib_lite_renderer_unload_texture(tile->cur_tex);
+                    tile->has_cur = false;
+                }
+                music_rgb565_free(&tile->cur_buf);
+                tile->cur_buf = tile->next_buf;
+                memset(&tile->next_buf, 0, sizeof(tile->next_buf));
+                tile->cur_tex = tile->next_tex;
+                tile->next_tex = (raylib_lite_renderer_texture_t){0};
+                tile->has_cur = true;
+                tile->has_next = false;
+                tile->cur_queue_idx = tile->next_queue_idx;
+                memcpy(tile->cur_hash, tile->next_hash, sizeof(tile->cur_hash));
+                tile->next_hash[0] = '\0';
+                app_game_set_wall_slot(st->game, s, tile->cur_hash, tile->cur_queue_idx);
+            }
+        }
+        if (tile->flip_t >= 1.0f) {
+            tile->flip_t = 0.0f;
+            tile->flipping = false;
+        }
+    }
+}
+
+static void wall_free_all(host_state_t *st)
+{
+    for (int s = 0; s < WALL_TILE_COUNT; ++s) {
+        wall_tile_t *tile = &st->wall_tiles[s];
+        if (tile->has_cur) {
+            raylib_lite_renderer_unload_texture(tile->cur_tex);
+            tile->has_cur = false;
+        }
+        music_rgb565_free(&tile->cur_buf);
+        if (tile->has_next) {
+            raylib_lite_renderer_unload_texture(tile->next_tex);
+            tile->has_next = false;
+        }
+        music_rgb565_free(&tile->next_buf);
+#ifdef RAYLIB_LITE_GAME_NATIVE
+        if (st->pending_wall[s].ready) {
+            music_rgb565_free(&st->pending_wall[s].decoded);
+            st->pending_wall[s].ready = false;
+        }
+#endif
     }
 }
 
@@ -1510,7 +1782,202 @@ static void render_quick_adjust_overlay(const app_game_snapshot_t *snap)
     draw_silk_str(hint, 240 - hw / 2, py + 10, 2, color_mul_alpha(hc, a), false);
 }
 
-/* --- Page 2: Sharp Pixel Dual-Tab Lyrics | Playlist Drawer --- */
+/* --- Page 2: Sharp Pixel 3-Tab Cover Wall | Lyrics | Playlist Drawer --- */
+
+static void render_wall_grid(const host_state_t *st,
+                             const app_game_snapshot_t *snap,
+                             const music_snapshot_t *m,
+                             int oy)
+{
+    DrawRectangle(0, oy, GAME_WIDTH, GAME_HEIGHT, PX_BG);
+
+    for (int s = 0; s < WALL_TILE_COUNT; ++s) {
+        const int row = s / 3;
+        const int col = s % 3;
+        const int cx = col * 160 + 1;
+        const int cy = oy + row * 160 + 1;
+        const int cw = 158;
+        const int ch = 158;
+        const wall_tile_t *tile = &st->wall_tiles[s];
+
+        DrawRectangle(cx, cy, cw, ch, (Color){14, 14, 24, 255});
+
+        /* While a tile is lifted in Hero zoom, leave its grid cell recessed dark */
+        if (st->wall_hero_active && s == (int)st->wall_hero_slot) {
+            DrawRectangle(cx, cy, cw, ch, PX_BG);
+            continue;
+        }
+
+        if (tile->has_cur) {
+            float scale = 1.0f;
+            bool is_flipping = tile->flipping;
+            if (is_flipping) {
+                float t = tile->flip_t;
+                if (t < 0.0f) t = 0.0f;
+                if (t > 1.0f) t = 1.0f;
+                /* Smooth cubic ease-in-out for classic 3D card-flip feel */
+                float u = (t < 0.5f)
+                              ? (4.0f * t * t * t)
+                              : (1.0f - powf(-2.0f * t + 2.0f, 3.0f) * 0.5f);
+                scale = fabsf(cosf(u * 3.14159265f));
+            }
+            uint8_t shade = is_flipping ? (uint8_t)(120 + (int)(135.0f * scale)) : 255u;
+            Color tint = {shade, shade, shade, 255};
+
+            if (!is_flipping) {
+                draw_rtex(tile->cur_tex, (float)cx, (float)cy, (float)cw, (float)ch, tint);
+            } else if (tile->flip_mode == 0u) {
+                /* Horizontal 3D card flip */
+                float dw = (float)cw * scale;
+                if (dw < 2.0f) dw = 2.0f;
+                float dx = (float)cx + ((float)cw - dw) * 0.5f;
+                draw_rtex(tile->cur_tex, dx, (float)cy, dw, (float)ch, tint);
+                uint8_t glint_a = (uint8_t)((1.0f - scale) * 110.0f);
+                DrawRectangle((int)dx, cy, 2, ch, (Color){255, 255, 255, glint_a});
+            } else {
+                /* Vertical 3D card flip */
+                float dh = (float)ch * scale;
+                if (dh < 2.0f) dh = 2.0f;
+                float dy = (float)cy + ((float)ch - dh) * 0.5f;
+                draw_rtex(tile->cur_tex, (float)cx, dy, (float)cw, dh, tint);
+                uint8_t glint_a = (uint8_t)((1.0f - scale) * 110.0f);
+                DrawRectangle(cx, (int)dy, cw, 2, (Color){255, 255, 255, glint_a});
+            }
+
+            /* Highlight currently active track's tile by exact cover asset hash */
+            if (!is_flipping && snap->has_track &&
+                m->wall_hash[0] && tile->cur_hash[0] &&
+                strcmp(tile->cur_hash, m->wall_hash) == 0) {
+                const Color frame_c = snap->playing ? PX_ACCENT : PX_AMBER;
+                const int bw = snap->playing ? 4 : 3;
+                /* Outer sharp pixel accent frame */
+                DrawRectangle(cx, cy, cw, bw, frame_c);
+                DrawRectangle(cx, cy + ch - bw, cw, bw, frame_c);
+                DrawRectangle(cx, cy, bw, ch, frame_c);
+                DrawRectangle(cx + cw - bw, cy, bw, ch, frame_c);
+                /* Inner dark contrast hairline so frame pops on red/bright covers */
+                DrawRectangle(cx + bw, cy + bw, cw - bw * 2, 2, PX_BG);
+                DrawRectangle(cx + bw, cy + ch - bw - 2, cw - bw * 2, 2, PX_BG);
+                DrawRectangle(cx + bw, cy + bw, 2, ch - bw * 2, PX_BG);
+                DrawRectangle(cx + cw - bw - 2, cy + bw, 2, ch - bw * 2, PX_BG);
+
+                if (snap->playing) {
+                    /* Bottom-right sharp pixel EQ badge (40x24) */
+                    const int bx = cx + cw - 46;
+                    const int by = cy + ch - 30;
+                    DrawRectangle(bx + 2, by + 2, 40, 24, PX_SHADOW);
+                    DrawRectangle(bx, by, 40, 24, (Color){9, 9, 16, 238});
+                    DrawRectangle(bx, by, 40, 2, PX_ACCENT);
+                    DrawRectangle(bx, by + 22, 40, 2, PX_ACCENT);
+                    DrawRectangle(bx, by, 2, 24, PX_ACCENT);
+                    DrawRectangle(bx + 38, by, 2, 24, PX_ACCENT);
+                    for (int b = 0; b < 4; ++b) {
+                        int bh = 4 + (int)(snap->eq_bars[b * 4 + 2] * 12.0f);
+                        if (bh > 14) bh = 14;
+                        bh = (bh / 2) * 2;
+                        DrawRectangle(bx + 6 + b * 8, by + 19 - bh, 5, bh, PX_MINT);
+                    }
+                    /* Top-left crisp pixel NOW indicator plate */
+                    const int tx = cx + 6;
+                    const int ty = cy + 6;
+                    const int nw = measure_silk_str("NOW", 1);
+                    const int tw = nw + 12;
+                    DrawRectangle(tx, ty, tw, 16, (Color){9, 9, 16, 228});
+                    DrawRectangle(tx, ty, 3, 16, PX_ACCENT);
+                    draw_silk_str("NOW", tx + 7, ty + 4, 1, PX_WHITE, false);
+                } else {
+                    /* Bottom-right sharp pixel PAUSED badge (32x22) */
+                    const int bx = cx + cw - 38;
+                    const int by = cy + ch - 28;
+                    DrawRectangle(bx + 2, by + 2, 32, 22, PX_SHADOW);
+                    DrawRectangle(bx, by, 32, 22, (Color){9, 9, 16, 238});
+                    DrawRectangle(bx, by, 32, 2, PX_AMBER);
+                    DrawRectangle(bx, by + 20, 32, 2, PX_AMBER);
+                    DrawRectangle(bx, by, 2, 22, PX_AMBER);
+                    DrawRectangle(bx + 30, by, 2, 22, PX_AMBER);
+                    DrawRectangle(bx + 9, by + 5, 4, 12, PX_AMBER);
+                    DrawRectangle(bx + 19, by + 5, 4, 12, PX_AMBER);
+                }
+            }
+        } else {
+            /* Subtle animated pixel loading placeholder */
+            float pulse = 0.5f + 0.5f * sinf((float)snap->tick * 0.08f + (float)s * 0.7f);
+            uint8_t ba = (uint8_t)(40 + (int)(45.0f * pulse));
+            DrawRectangle(cx + 2, cy + 2, cw - 4, ch - 4, PX_SURFACE);
+            DrawRectangleLines(cx + 28, cy + 28, cw - 56, ch - 56, (Color){82, 88, 126, ba});
+        }
+    }
+
+    if (snap->ripple_alpha > 0.04f) {
+        int r = ((int)snap->ripple_radius / 2) * 2;
+        Color rc = {255, 107, 74, (uint8_t)(snap->ripple_alpha * 220.0f)};
+        int rx = snap->ripple_x - r;
+        int ry = oy + snap->ripple_y - r;
+        int rw = r * 2;
+        DrawRectangle(rx, ry, rw, 2, rc);
+        DrawRectangle(rx, ry + rw - 2, rw, 2, rc);
+        DrawRectangle(rx, ry, 2, rw, rc);
+        DrawRectangle(rx + rw - 2, ry, 2, rw, rc);
+    }
+}
+
+static void render_wall_hero_overlay(const host_state_t *st,
+                                     const app_game_snapshot_t *snap,
+                                     const music_snapshot_t *m)
+{
+    /* 1. Remaining 8 wall tiles underneath (lifted slot stays recessed) */
+    render_wall_grid(st, snap, m, 0);
+
+    float t = st->wall_hero_t;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    /* Smooth cubic ease-out: snappy lift-off, soft lock into fullscreen */
+    const float inv = 1.0f - t;
+    const float e = 1.0f - inv * inv * inv;
+
+    /* 2. Progressive obsidian dim scrim pushing surrounding tiles into depth */
+    uint8_t scrim_a = (uint8_t)(e * 215.0f);
+    if (scrim_a > 0u) {
+        DrawRectangle(0, 0, GAME_WIDTH, GAME_HEIGHT, (Color){9, 9, 16, scrim_a});
+    }
+
+    /* 3. Expanding Hero album cover from tapped 158x158 tile -> 480x480 fullscreen */
+    const int row = (int)(st->wall_hero_slot / 3u);
+    const int col = (int)(st->wall_hero_slot % 3u);
+    const float sx = (float)(col * 160 + 1);
+    const float sy = (float)(row * 160 + 1);
+    const float sw = 158.0f;
+    const float sh = 158.0f;
+
+    const float hx = sx * (1.0f - e);
+    const float hy = sy * (1.0f - e);
+    const float hw = sw + ((float)GAME_WIDTH - sw) * e;
+    const float hh = sh + ((float)GAME_HEIGHT - sh) * e;
+
+    /* Hard pixel drop shadow that melts away as the cover locks fullscreen */
+    const int shadow_px = (int)roundf(10.0f * (1.0f - e));
+    if (shadow_px > 0) {
+        uint8_t sa = (uint8_t)((1.0f - e) * 210.0f);
+        DrawRectangle((int)roundf(hx) + shadow_px, (int)roundf(hy) + shadow_px,
+                      (int)roundf(hw), (int)roundf(hh), (Color){0, 0, 0, sa});
+    }
+
+    draw_rtex(st->cover_tex, hx, hy, hw, hh, PX_WHITE);
+
+    /* Crisp coral pixel border that dissolves as the card reaches 480x480 edges */
+    uint8_t ba = (uint8_t)(inv * inv * 255.0f);
+    if (ba > 6u) {
+        const int bx = (int)roundf(hx);
+        const int by = (int)roundf(hy);
+        const int bw = (int)roundf(hw);
+        const int bh = (int)roundf(hh);
+        const Color bc = {PX_ACCENT.r, PX_ACCENT.g, PX_ACCENT.b, ba};
+        DrawRectangle(bx, by, bw, 2, bc);
+        DrawRectangle(bx, by + bh - 2, bw, 2, bc);
+        DrawRectangle(bx, by, 2, bh, bc);
+        DrawRectangle(bx + bw - 2, by, 2, bh, bc);
+    }
+}
 
 static void render_drawer_page(const host_state_t *st,
                                const app_game_snapshot_t *snap,
@@ -1523,9 +1990,15 @@ static void render_drawer_page(const host_state_t *st,
     const int px = snap->pointer_x;
     const int py = snap->pointer_y;
     const float hud_a = snap->drawer_hud_alpha;
-    const bool show_queue = !m->hide_queue && snap->on_queue_tab;
+    const app_drawer_tab_t tab = m->hide_queue ? APP_DRAWER_LYRICS : snap->drawer_tab;
+    const bool show_wall = (tab == APP_DRAWER_WALL);
+    const bool show_queue = (tab == APP_DRAWER_QUEUE);
 
-    if (st->has_cover_tex) {
+    if (show_wall) {
+        /* Pure edge-to-edge 3x3 Cover Wall without a top tab bar. */
+        render_wall_grid(st, snap, m, oy);
+        return;
+    } else if (st->has_cover_tex) {
         /* Keep the album cover clearly visible behind the drawer/lyrics. */
         draw_rtex(st->cover_tex, 0.0f, (float)oy, 480.0f, 480.0f, PX_WHITE);
         DrawRectangle(0, oy, 480, 480, (Color){9, 9, 16, 140});
@@ -1535,39 +2008,52 @@ static void render_drawer_page(const host_state_t *st,
 
     /* Sharp 2px-Bordered Segmented Tab Bar (auto-fades with HUD) */
     if (hud_a > 0.02f) {
-        draw_px_panel(76, oy + 18, 328, 42,
-                      color_mul_alpha(PX_SURFACE, hud_a),
-                      color_mul_alpha(PX_BORDER, hud_a), 4);
         if (m->hide_queue) {
+            draw_px_panel(76, oy + 18, 328, 42,
+                          color_mul_alpha(PX_SURFACE, hud_a),
+                          color_mul_alpha(PX_BORDER, hud_a), 4);
             DrawRectangle(80, oy + 22, 320, 34, color_mul_alpha(PX_ACCENT, hud_a));
             DrawRectangle(80, oy + 22, 320, 2, (Color){255, 255, 255, (uint8_t)(70 * hud_a)});
             int lw = measure_silk_str("LYRICS", 2);
             draw_silk_str("LYRICS", 240 - lw / 2, oy + 34, 2,
                           color_mul_alpha(PX_WHITE, hud_a), false);
         } else {
-            if (!show_queue) {
-                DrawRectangle(80, oy + 22, 160, 34, color_mul_alpha(PX_ACCENT, hud_a));
-                DrawRectangle(80, oy + 22, 160, 2, (Color){255, 255, 255, (uint8_t)(70 * hud_a)});
-            } else {
-                DrawRectangle(240, oy + 22, 160, 34, color_mul_alpha(PX_ACCENT, hud_a));
-                DrawRectangle(240, oy + 22, 160, 2, (Color){255, 255, 255, (uint8_t)(70 * hud_a)});
-            }
-            DrawRectangle(239, oy + 20, 2, 38, color_mul_alpha(PX_BORDER, hud_a));
+            draw_px_panel(36, oy + 18, 408, 42,
+                          color_mul_alpha(PX_SURFACE, hud_a),
+                          color_mul_alpha(PX_BORDER, hud_a), 4);
+            const int seg_x[3] = {40, 174, 308};
+            const int seg_w[3] = {132, 132, 132};
+            const int active_i = (int)tab;
+            DrawRectangle(seg_x[active_i], oy + 22, seg_w[active_i], 34,
+                          color_mul_alpha(PX_ACCENT, hud_a));
+            DrawRectangle(seg_x[active_i], oy + 22, seg_w[active_i], 2,
+                          (Color){255, 255, 255, (uint8_t)(70 * hud_a)});
+            DrawRectangle(172, oy + 20, 2, 38, color_mul_alpha(PX_BORDER, hud_a));
+            DrawRectangle(306, oy + 20, 2, 38, color_mul_alpha(PX_BORDER, hud_a));
+
+            int ww = measure_silk_str("WALL", 2);
+            draw_silk_str("WALL", seg_x[0] + (seg_w[0] - ww) / 2, oy + 34, 2,
+                          color_mul_alpha(show_wall ? PX_WHITE : PX_MUTED, hud_a), false);
 
             int lw = measure_silk_str("LYRICS", 2);
-            draw_silk_str("LYRICS", 160 - lw / 2, oy + 34, 2,
-                          color_mul_alpha(show_queue ? PX_MUTED : PX_WHITE, hud_a), false);
+            draw_silk_str("LYRICS", seg_x[1] + (seg_w[1] - lw) / 2, oy + 34, 2,
+                          color_mul_alpha((tab == APP_DRAWER_LYRICS) ? PX_WHITE : PX_MUTED, hud_a),
+                          false);
 
-            char qtab[24];
+            char qtab[20];
             if (snap->connected && m->queue_total > 0u) {
-                snprintf(qtab, sizeof(qtab), "QUEUE %u", (unsigned)m->queue_total);
+                snprintf(qtab, sizeof(qtab), "LIST %u", (unsigned)m->queue_total);
             } else {
                 snprintf(qtab, sizeof(qtab), "QUEUE");
             }
             int qw = measure_silk_str(qtab, 2);
-            draw_silk_str(qtab, 320 - qw / 2, oy + 34, 2,
+            draw_silk_str(qtab, seg_x[2] + (seg_w[2] - qw) / 2, oy + 34, 2,
                           color_mul_alpha(show_queue ? PX_WHITE : PX_MUTED, hud_a), false);
         }
+    }
+
+    if (show_wall) {
+        return;
     }
 
     /* Dynamic content area: expands to full screen as the HUD fades out. */
@@ -1781,6 +2267,7 @@ static int initialize(void *value, const char *asset_root)
     atomic_init(&st->state_dirty, false);
     atomic_init(&st->wake_glyph_hash, 0u);
     atomic_init(&st->wake_cover_hash, 0u);
+    atomic_init(&st->hero_skip_preview_until_ms, 0);
     top_button_init(st);
     bottom_left_button_init(st);
     start_native_network(st);
@@ -1814,6 +2301,7 @@ static void shutdown(void *value)
     }
     music_rgb565_free(&st->cover_buf);
     music_rgb565_free(&st->pending_cover);
+    wall_free_all(st);
     free(st->pending_glyph_pack);
     st->pending_glyph_pack = NULL;
 #ifdef RAYLIB_LITE_GAME_NATIVE
@@ -1832,6 +2320,9 @@ static void input(void *value, const raylib_lite_game_input_v1_t *event)
     host_state_t *st = value;
     if (!event || !st->game) return;
     if (event->type == RAYLIB_LITE_GAME_INPUT_POINTER && event->track_id == 0) {
+        if (st->wall_hero_active) {
+            return;
+        }
         app_game_set_pointer(st->game, event->x, event->y, event->pressed);
     } else if (event->type == RAYLIB_LITE_GAME_INPUT_CONTROL) {
         switch (event->code) {
@@ -2144,6 +2635,27 @@ static void update(void *value)
         xSemaphoreGive(st->lock);
     }
 after_assets:
+    if (st->lock && xSemaphoreTake(st->lock, 0) == pdTRUE) {
+        pending_wall_tile_t ready_tiles[WALL_TILE_COUNT];
+        memset(ready_tiles, 0, sizeof(ready_tiles));
+        bool any_wall = false;
+        for (int s = 0; s < WALL_TILE_COUNT; ++s) {
+            if (st->pending_wall[s].ready) {
+                ready_tiles[s] = st->pending_wall[s];
+                memset(&st->pending_wall[s], 0, sizeof(st->pending_wall[s]));
+                any_wall = true;
+            }
+        }
+        xSemaphoreGive(st->lock);
+        if (any_wall) {
+            for (uint8_t s = 0; s < WALL_TILE_COUNT; ++s) {
+                if (ready_tiles[s].ready) {
+                    wall_accept_tile(st, s, &ready_tiles[s].decoded,
+                                     ready_tiles[s].hash, ready_tiles[s].queue_idx);
+                }
+            }
+        }
+    }
     if (st->net && (atomic_exchange(&st->state_dirty, false) ||
                     (app_game_read(st->game).tick % 15u) == 0u)) {
         music_net_get_snapshot(st->net, &st->net_snap);
@@ -2153,7 +2665,33 @@ after_assets:
 
     app_game_update(st->game);
 
+    uint8_t hero_slot = 0u;
+    if (app_game_pop_wall_hero(st->game, &hero_slot)) {
+        wall_start_hero(st, hero_slot);
+    }
+    if (st->wall_hero_active) {
+        st->wall_hero_t += (1.0f / 60.0f) / WALL_HERO_DURATION_S;
+        if (st->wall_hero_t >= 1.0f) {
+            st->wall_hero_active = false;
+            st->wall_hero_t = 0.0f;
+            app_game_enter_cover_from_hero(st->game);
+        }
+    } else {
+        wall_tick_animations(st, 1.0f / 60.0f);
+    }
+
 #ifdef RAYLIB_LITE_GAME_NATIVE
+    {
+        const app_game_snapshot_t cur_ui = app_game_read(st->game);
+        const music_snapshot_t *cur_m = app_game_music(st->game);
+        const bool wall_on = !st->wall_hero_active &&
+                             cur_ui.connected && cur_m && !cur_m->hide_queue &&
+                             cur_ui.target_page == APP_PAGE_DRAWER &&
+                             cur_ui.drawer_tab == APP_DRAWER_WALL;
+        if (st->net) {
+            music_net_set_wall_active(st->net, wall_on);
+        }
+    }
     uint16_t auto_s = app_game_get_auto_lock_seconds(st->game);
     if (auto_s != st->auto_lock_saved) {
         nvs_handle_t nvs = 0;
@@ -2188,7 +2726,7 @@ after_assets:
         const app_game_snapshot_t ui = app_game_read(st->game);
         const music_snapshot_t *m = app_game_music(st->game);
         if (ui.connected && ui.has_track && m) {
-            const uint32_t snap_h = compute_snap_hash(m, ui.target_page, ui.on_queue_tab);
+            const uint32_t snap_h = compute_snap_hash(m, ui.target_page, ui.drawer_tab);
             const uint32_t glyph_h = atomic_load(&st->wake_glyph_hash);
             const uint32_t cover_h = atomic_load(&st->wake_cover_hash);
             const bool dirty = (snap_h != st->saved_snap_hash) ||
@@ -2255,11 +2793,16 @@ static int render(void *value)
         return 0;
     }
 
-    render_settings_page(&snap, m, 0 - cam);
-    render_cover_page(st, &snap, m, 480 - cam);
-    render_drawer_page(st, &snap, m, 960 - cam);
-    render_toast_overlay(&snap);
-    render_quick_adjust_overlay(&snap);
+    if (st->wall_hero_active && st->has_cover_tex) {
+        render_wall_hero_overlay(st, &snap, m);
+        render_quick_adjust_overlay(&snap);
+    } else {
+        render_settings_page(&snap, m, 0 - cam);
+        render_cover_page(st, &snap, m, 480 - cam);
+        render_drawer_page(st, &snap, m, 960 - cam);
+        render_toast_overlay(&snap);
+        render_quick_adjust_overlay(&snap);
+    }
 
     EndDrawing();
 #ifdef RAYLIB_LITE_GAME_NATIVE

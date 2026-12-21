@@ -5,6 +5,15 @@ struct QueueItem {
     let title: String
     let artist: String
     let durationMs: Int
+    let picURL: String
+
+    init(trackID: String, title: String, artist: String, durationMs: Int, picURL: String = "") {
+        self.trackID = trackID
+        self.title = title
+        self.artist = artist
+        self.durationMs = durationMs
+        self.picURL = picURL
+    }
 }
 
 struct LyricLine {
@@ -25,6 +34,8 @@ struct TrackState {
     var volume: Int = -1
     var artworkData: Data? = nil
     var artworkKey: String = ""
+    var trackID: String = ""
+    var picURL: String = ""
     var lyrics: [LyricLine] = []
     var queue: [QueueItem] = []
     var queueIndex: Int = -1
@@ -67,6 +78,7 @@ struct WireSnapshot: Codable {
     let volume: Int
     let artwork_low_hash: String
     let artwork_hash: String
+    let wall_hash: String
     let glyph_hash: String
     let lyrics_lines: [LyricRow]
     let lyrics_active: Int

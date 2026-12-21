@@ -43,12 +43,14 @@ typedef enum {
     MUSIC_CMD_QUEUE_PAGE_NEXT,
     MUSIC_CMD_QUEUE_SYNC,
     MUSIC_CMD_QUEUE_PLAY,
+    MUSIC_CMD_WALL_PLAY,
     MUSIC_CMD_REFRESH,
 } music_command_t;
 
 typedef struct {
     music_command_t cmd;
     int32_t value; /* Used by SET_VOLUME (0..100) and QUEUE_PLAY (absolute index) */
+    char arg[MUSIC_STR_HASH_MAX]; /* Used by WALL_PLAY (12-char cover asset hash) */
 } music_command_msg_t;
 
 typedef struct {
@@ -92,6 +94,7 @@ typedef struct {
     char status_text[MUSIC_STR_STATUS_MAX];
     char artwork_low_hash[MUSIC_STR_HASH_MAX];
     char artwork_hash[MUSIC_STR_HASH_MAX];
+    char wall_hash[MUSIC_STR_HASH_MAX];
     char glyph_hash[MUSIC_STR_HASH_MAX];
     music_lyric_line_t lyrics[MUSIC_LYRICS_MAX_LINES];
     music_queue_item_t queue[MUSIC_QUEUE_PAGE_SIZE];

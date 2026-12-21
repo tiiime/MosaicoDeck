@@ -20,6 +20,22 @@ typedef enum {
     MUSIC_ASSET_COVER_HD,
 } music_asset_kind_t;
 
+enum {
+    MUSIC_WALL_TILE_COUNT = 9,
+    MUSIC_WALL_MANIFEST_MAX = 36,
+};
+
+/**
+ * Callback invoked from the background asset task when a 160x160 wall cover tile
+ * JPEG has been fetched for a 3x3 Cover Wall slot (0..8).
+ */
+typedef void (*music_net_wall_tile_cb_t)(uint8_t slot,
+                                         int16_t queue_index,
+                                         const char *hash,
+                                         const void *jpeg_data,
+                                         size_t jpeg_size,
+                                         void *user_ctx);
+
 /**
  * Callback invoked from the background asset task whenever a new glyph pack or
  * JPEG cover asset is fetched (or cleared when data == NULL, size == 0).
@@ -52,6 +68,8 @@ typedef struct {
     void *state_ctx;
     music_net_power_off_cb_t power_off_cb;
     void *power_off_ctx;
+    music_net_wall_tile_cb_t wall_tile_cb;
+    void *wall_tile_ctx;
 } music_net_config_t;
 
 esp_err_t music_net_create(const music_net_config_t *config,
@@ -75,6 +93,9 @@ void music_net_delete(music_net_handle_t handle);
 void music_net_get_snapshot(music_net_handle_t handle, music_snapshot_t *out);
 
 esp_err_t music_net_send_command(music_net_handle_t handle, music_command_msg_t msg);
+
+/** Enable or pause on-demand background fetching for the 3x3 Cover Wall tab. */
+void music_net_set_wall_active(music_net_handle_t handle, bool active);
 
 #ifdef __cplusplus
 }

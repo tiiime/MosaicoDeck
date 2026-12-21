@@ -22,6 +22,8 @@ final class NetEaseClient {
     private let assetQueue = DispatchQueue(label: "com.mosaico.mosaicodeck.assets", qos: .utility)
     private var metaCache: [String: NetEaseSongMeta] = [:]
     private var artCache: [String: Data] = [:]
+    private var wallThumbCache: [String: Data] = [:]
+    private var wallThumbOrder: [String] = []
     private var artRetryAt: [String: Date] = [:]
     private var lyricsCache: [String: [LyricLine]] = [:]
     private var inFlightMeta: Set<String> = []
@@ -487,7 +489,7 @@ final class NetEaseClient {
         return []
     }
 
-    private func downloadArtworkURL(_ rawURL: String) -> Data? {
+    private func downloadArtworkURL(_ rawURL: String, sizeParam: Int = 480) -> Data? {
         if rawURL.isEmpty { return nil }
         var urlString = rawURL
         if urlString.hasPrefix("http://") {
@@ -497,7 +499,8 @@ final class NetEaseClient {
         if urlString.contains("param=") {
             candidates.append(urlString)
         } else {
-            candidates.append(urlString + (urlString.contains("?") ? "&param=480y480" : "?param=480y480"))
+            let p = "param=\(sizeParam)y\(sizeParam)"
+            candidates.append(urlString + (urlString.contains("?") ? "&\(p)" : "?\(p)"))
             candidates.append(urlString)
         }
         for candidate in candidates {
@@ -506,6 +509,45 @@ final class NetEaseClient {
             }
         }
         return nil
+    }
+
+    func fetchWallThumbnail(trackID: String, picURL initialPicURL: String) -> Data? {
+        if trackID.isEmpty && initialPicURL.isEmpty { return nil }
+        let cacheKey: String = {
+            if !initialPicURL.isEmpty, let comps = URLComponents(string: initialPicURL), !comps.path.isEmpty {
+                return "pic:" + comps.path.lowercased()
+            }
+            return trackID.isEmpty ? initialPicURL : "id:" + trackID
+        }()
+        cacheLock.lock()
+        if let cached = wallThumbCache[cacheKey] {
+            cacheLock.unlock()
+            return cached
+        }
+        let cachedMetaURL = trackID.isEmpty ? "" : (metaCache[trackID]?.picURL ?? "")
+        let root = cachedRoot
+        cacheLock.unlock()
+
+        var url = !initialPicURL.isEmpty ? initialPicURL : cachedMetaURL
+        if url.isEmpty, !trackID.isEmpty {
+            if let root, let local = lookupSQLiteMeta(root: root, songID: trackID), !local.picURL.isEmpty {
+                url = local.picURL
+            } else if let pub = fetchPublicSongMeta(songID: trackID), !pub.picURL.isEmpty {
+                url = pub.picURL
+            }
+        }
+        guard !url.isEmpty, let data = downloadArtworkURL(url, sizeParam: 160) else { return nil }
+        cacheLock.lock()
+        if wallThumbCache[cacheKey] == nil {
+            wallThumbOrder.append(cacheKey)
+        }
+        wallThumbCache[cacheKey] = data
+        while wallThumbOrder.count > 96 {
+            let old = wallThumbOrder.removeFirst()
+            wallThumbCache.removeValue(forKey: old)
+        }
+        cacheLock.unlock()
+        return data
     }
 
     private func scheduleArtwork(songID: String, initialPicURL: String) {
@@ -586,7 +628,9 @@ final class NetEaseClient {
             let val = jsonDouble(tr[key])
             if val > 0 { durMs = Int(val); break }
         }
-        return QueueItem(trackID: tid, title: title, artist: artist, durationMs: durMs)
+        let albumObj = (tr["album"] as? [String: Any]) ?? (tr["al"] as? [String: Any]) ?? [:]
+        let picURL = (albumObj["picUrl"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return QueueItem(trackID: tid, title: title, artist: artist, durationMs: durMs, picURL: picURL)
     }
 
     private func readQueueFile(_ path: String) -> (items: [QueueItem], hint: Int, mtime: TimeInterval) {
@@ -726,6 +770,8 @@ final class NetEaseClient {
             volume: vol,
             artworkData: art,
             artworkKey: art != nil ? "netease:\(songID)" : "",
+            trackID: songID,
+            picURL: meta.picURL,
             lyrics: lyrics,
             queue: items,
             queueIndex: qidx,
@@ -827,7 +873,7 @@ final class NetEaseClient {
 
     private func dispatchQueuePlay(_ payload: [String: Any]) -> (Bool, String) {
         let targetIdx = jsonInt(payload["index"] ?? -1)
-        if targetIdx < 0 { return (false, "invalid queue index") }
+        let directOnly = (payload["direct_only"] as? Bool) ?? false
         let root = dataRoot()
         let items = lastQueueItems
         var curIdx = jsonInt(payload["current_index"] ?? lastQueueIndex)
@@ -837,60 +883,61 @@ final class NetEaseClient {
         if targetTid.isEmpty && targetIdx >= 0 && targetIdx < items.count {
             targetTid = items[targetIdx].trackID
         }
+        if targetIdx < 0 && targetTid.isEmpty {
+            return (false, "invalid queue target")
+        }
         let activeTid = root.flatMap { scanLatestSongID($0)?.songID } ?? ""
         if !activeTid.isEmpty && !items.isEmpty {
             let detectedIdx = indexForTrack(items, activeTid, hint: curIdx)
             if detectedIdx >= 0 { curIdx = detectedIdx }
         }
-        if curIdx < 0 {
-            let (ok, msg) = Self.sendMediaKey("play_pause")
-            if ok { manualPaused = lastPlaying }
-            return (ok, msg)
-        }
-        if targetIdx == curIdx {
-            if lastPlaying { return (true, "already playing idx=\(targetIdx)") }
+        if (!targetTid.isEmpty && !activeTid.isEmpty && targetTid == activeTid) ||
+           (targetIdx >= 0 && targetIdx == curIdx) {
+            if lastPlaying { return (true, "already playing id=\(targetTid)") }
             let (ok, msg) = Self.sendMediaKey("play_pause")
             if ok { manualPaused = false }
             return (ok, msg)
         }
         manualPaused = false
 
-        if !targetTid.isEmpty && openOrpheusPlay(songID: targetTid) {
-            guard let root else { return (true, "direct orpheus play -> id=\(targetTid)") }
-            let (detectedTid, reached) = waitForTarget(root: root, targetTid: targetTid, timeout: 4.5)
-            if reached { return (true, "direct orpheus play -> id=\(targetTid)") }
-            let fallbackIdx = indexForTrack(items, detectedTid, hint: curIdx)
-            if fallbackIdx >= 0 { curIdx = fallbackIdx }
-            if curIdx == targetIdx { return (true, "direct orpheus play -> id=\(targetTid)") }
+        // Always prefer direct orpheus:// song launch by track ID. Never fall back
+        // to blind media-key stepping after a successful orpheus launch, because
+        // cached tracks / shuffle mode / FM mode cause waitForTarget to lag and
+        // media-key stepping would spam Next/Prev multiple times.
+        if !targetTid.isEmpty {
+            if openOrpheusPlay(songID: targetTid) {
+                if let root {
+                    let (_, reached) = waitForTarget(root: root, targetTid: targetTid, timeout: 2.0)
+                    if reached && targetIdx >= 0 {
+                        lastQueueIndex = targetIdx
+                    }
+                }
+                return (true, "direct orpheus play -> id=\(targetTid)")
+            }
+            if directOnly {
+                return (false, "orpheus play failed -> id=\(targetTid)")
+            }
+        }
+        if directOnly || targetIdx < 0 || total <= 0 || targetIdx >= total {
+            return (false, "cannot step without valid queue index")
+        }
+        if curIdx < 0 {
+            let (ok, msg) = Self.sendMediaKey("play_pause")
+            if ok { manualPaused = lastPlaying }
+            return (ok, msg)
         }
 
-        var totalSteps = 0
-        var lastMsg = "ok"
-        var direction = "next"
-        for _ in 0..<3 {
-            let delta = Self.shortestQueueDelta(cur: curIdx, target: targetIdx, total: total)
-            if delta == 0 { break }
-            direction = delta > 0 ? "next" : "previous"
-            let (ok, msg, stepped) = stepMediaKeys(delta: delta, delay: 0.02)
-            lastMsg = msg
-            if !ok { return (false, lastMsg) }
-            totalSteps += stepped
-            guard let root, !items.isEmpty else { break }
-            var detectedTid = ""
-            if !targetTid.isEmpty {
-                let timeout = max(2.0, 0.2 * Double(max(1, stepped)) + 1.5)
-                let (tid, reached) = waitForTarget(root: root, targetTid: targetTid, timeout: timeout)
-                if reached { break }
-                detectedTid = tid
-            } else if let det = scanLatestSongID(root) {
-                detectedTid = det.songID
-            }
-            let actualIdx = indexForTrack(items, detectedTid, hint: curIdx)
-            if actualIdx < 0 { break }
-            curIdx = actualIdx
-            if curIdx == targetIdx { break }
+        let delta = Self.shortestQueueDelta(cur: curIdx, target: targetIdx, total: total)
+        if delta == 0 {
+            return (true, "already at idx=\(targetIdx)")
         }
+        if abs(delta) > 8 {
+            return (false, "refusing blind media-key jump delta=\(delta)")
+        }
+        let direction = delta > 0 ? "next" : "previous"
+        let (ok, msg, stepped) = stepMediaKeys(delta: delta, delay: 0.04)
+        if !ok { return (false, msg) }
         lastQueueIndex = targetIdx
-        return (true, "stepped \(direction) x\(totalSteps) -> idx=\(targetIdx)")
+        return (true, "stepped \(direction) x\(stepped) -> idx=\(targetIdx)")
     }
 }

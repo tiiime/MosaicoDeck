@@ -238,6 +238,10 @@ final class HTTPServer {
             sendHTTP(fd, status: 200, contentType: "application/json; charset=utf-8", body: core.snapshotData())
             return
         }
+        if path == "/wall/manifest" {
+            sendHTTP(fd, status: 200, contentType: "application/json; charset=utf-8", body: core.wallManifestData())
+            return
+        }
         if path == "/device/shutdown" {
             var addr = sockaddr_in()
             var len = socklen_t(MemoryLayout<sockaddr_in>.size)

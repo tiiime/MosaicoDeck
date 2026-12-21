@@ -74,6 +74,11 @@ static const asset_slot_desc_t k_asset_slots[ASSET_SLOT_COUNT] = {
     {MUSIC_ASSET_COVER_HD, "artwork"},
 };
 
+typedef struct {
+    int16_t queue_index;
+    char hash[MUSIC_STR_HASH_MAX];
+} wall_manifest_entry_t;
+
 struct music_net_t {
     music_net_config_t config;
     SemaphoreHandle_t mutex;
@@ -113,6 +118,16 @@ struct music_net_t {
 
     /* Owned solely by music_asset_task */
     char applied_hashes[ASSET_SLOT_COUNT][MUSIC_STR_HASH_MAX];
+    atomic_bool wall_active;
+    wall_manifest_entry_t wall_manifest[MUSIC_WALL_MANIFEST_MAX];
+    uint8_t wall_manifest_count;
+    uint16_t wall_last_queue_total;
+    uint64_t wall_last_manifest_ms;
+    uint64_t wall_last_swap_ms;
+    char wall_slot_hash[MUSIC_WALL_TILE_COUNT][MUSIC_STR_HASH_MAX];
+    int8_t wall_prev_slot_a;
+    int8_t wall_prev_slot_b;
+    uint32_t wall_rng;
 
     /* Owned solely by music_net_task */
     char ws_rx_buf[NET_WS_RX_CAP];
@@ -672,12 +687,370 @@ static bool fetch_slot_asset(music_net_handle_t net,
     return delivered;
 }
 
+static uint32_t wall_next_rand(music_net_handle_t net)
+{
+    uint32_t x = net->wall_rng;
+    if (x == 0u) {
+        x = (uint32_t)(esp_timer_get_time() ^ 0x9E3779B9u);
+        if (x == 0u) x = 0x12345678u;
+    }
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    net->wall_rng = x;
+    return x;
+}
+
+static bool http_get_small_buffer(music_net_handle_t net,
+                                  const char *url,
+                                  size_t max_bytes,
+                                  uint8_t **out_buf,
+                                  size_t *out_len)
+{
+    *out_buf = NULL;
+    *out_len = 0;
+    esp_http_client_config_t http_cfg = {
+        .url = url,
+        .timeout_ms = NET_HTTP_TIMEOUT_MS,
+        .buffer_size = 2048,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
+    if (!client) return false;
+    if (esp_http_client_open(client, 0) != ESP_OK) {
+        esp_http_client_cleanup(client);
+        return false;
+    }
+    int64_t content_len = esp_http_client_fetch_headers(client);
+    int status = esp_http_client_get_status_code(client);
+    if (status != 200 || content_len <= 0 || (size_t)content_len > max_bytes) {
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return false;
+    }
+    uint8_t *buf = heap_caps_malloc((size_t)content_len + 1u, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) buf = malloc((size_t)content_len + 1u);
+    if (!buf) {
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return false;
+    }
+    size_t total = 0;
+    while (total < (size_t)content_len && !atomic_load(&net->stop_requested)) {
+        int r = esp_http_client_read(client, (char *)buf + total, (int)((size_t)content_len - total));
+        if (r <= 0) break;
+        total += (size_t)r;
+    }
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    if (total != (size_t)content_len) {
+        free(buf);
+        return false;
+    }
+    buf[total] = '\0';
+    *out_buf = buf;
+    *out_len = total;
+    return true;
+}
+
+static bool fetch_wall_manifest(music_net_handle_t net, const char *host, uint16_t port)
+{
+    char url[160];
+    snprintf(url, sizeof(url), "http://%.48s:%u/wall/manifest", host, (unsigned)port);
+    uint8_t *raw = NULL;
+    size_t raw_len = 0;
+    if (!http_get_small_buffer(net, url, 16384u, &raw, &raw_len)) {
+        return false;
+    }
+
+    const char *p = strstr((const char *)raw, "\"items\"");
+    uint8_t count = 0;
+    if (p) {
+        p = strchr(p, '[');
+        while (p && *p && count < MUSIC_WALL_MANIFEST_MAX) {
+            const char *obj = strchr(p, '{');
+            if (!obj) break;
+            const char *obj_end = strchr(obj, '}');
+            if (!obj_end) break;
+
+            int16_t idx = -1;
+            char hash[MUSIC_STR_HASH_MAX] = {0};
+
+            const char *ik = strstr(obj, "\"i\"");
+            if (ik && ik < obj_end) {
+                const char *colon = strchr(ik, ':');
+                if (colon && colon < obj_end) {
+                    idx = (int16_t)strtol(colon + 1, NULL, 10);
+                }
+            }
+            const char *hk = strstr(obj, "\"h\"");
+            if (hk && hk < obj_end) {
+                const char *colon = strchr(hk, ':');
+                if (colon && colon < obj_end) {
+                    const char *q1 = strchr(colon, '"');
+                    if (q1 && q1 < obj_end) {
+                        const char *q2 = strchr(q1 + 1, '"');
+                        if (q2 && q2 < obj_end) {
+                            size_t hlen = (size_t)(q2 - (q1 + 1));
+                            if (hlen > 0 && hlen < sizeof(hash)) {
+                                memcpy(hash, q1 + 1, hlen);
+                                hash[hlen] = '\0';
+                            }
+                        }
+                    }
+                }
+            }
+            if (idx >= 0 && hash[0]) {
+                net->wall_manifest[count].queue_index = idx;
+                snprintf(net->wall_manifest[count].hash, MUSIC_STR_HASH_MAX, "%s", hash);
+                count++;
+            }
+            p = obj_end + 1;
+        }
+    }
+    free(raw);
+
+    net->wall_manifest_count = count;
+    net->wall_last_manifest_ms = monotonic_ms();
+    ESP_LOGI(TAG, "Wall manifest refreshed: %u tiles ready", (unsigned)count);
+    return count > 0;
+}
+
+static bool wall_hash_visible(const music_net_handle_t net, const char *hash)
+{
+    if (!hash || !hash[0]) return false;
+    for (int s = 0; s < MUSIC_WALL_TILE_COUNT; ++s) {
+        if (net->wall_slot_hash[s][0] && strcmp(net->wall_slot_hash[s], hash) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int wall_find_manifest_by_hash(const music_net_handle_t net, const char *hash)
+{
+    if (!hash || !hash[0]) return -1;
+    for (uint8_t i = 0; i < net->wall_manifest_count; ++i) {
+        if (strcmp(net->wall_manifest[i].hash, hash) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static int wall_find_duplicate_slot(const music_net_handle_t net, const char *cur_wall_hash)
+{
+    for (int a = 0; a < MUSIC_WALL_TILE_COUNT; ++a) {
+        if (!net->wall_slot_hash[a][0]) continue;
+        for (int b = a + 1; b < MUSIC_WALL_TILE_COUNT; ++b) {
+            if (net->wall_slot_hash[b][0] &&
+                strcmp(net->wall_slot_hash[a], net->wall_slot_hash[b]) == 0) {
+                /* If this duplicate happens to be the playing cover, replace slot b
+                 * while keeping slot a intact. */
+                (void)cur_wall_hash;
+                return b;
+            }
+        }
+    }
+    return -1;
+}
+
+/* Returns true if more immediate fill work remains (so asset task loops faster). */
+static bool step_wall_fetcher(music_net_handle_t net)
+{
+    if (!atomic_load(&net->wall_active) || atomic_load(&net->suspend_requested) ||
+        !net->config.wall_tile_cb) {
+        return false;
+    }
+
+    char host[64] = {0};
+    uint16_t port = 0;
+    uint16_t queue_total = 0;
+    bool hide_queue = false;
+    char cur_wall_hash[MUSIC_STR_HASH_MAX] = {0};
+    xSemaphoreTake(net->mutex, portMAX_DELAY);
+    snprintf(host, sizeof(host), "%s", net->asset_host);
+    port = net->asset_port;
+    queue_total = net->snapshot.queue_total;
+    hide_queue = net->snapshot.hide_queue;
+    snprintf(cur_wall_hash, sizeof(cur_wall_hash), "%s", net->snapshot.wall_hash);
+    xSemaphoreGive(net->mutex);
+
+    if (!host[0] || port == 0 || hide_queue) {
+        return false;
+    }
+
+    const uint64_t now = monotonic_ms();
+    const bool queue_changed = (queue_total != net->wall_last_queue_total);
+    const bool cur_missing_manifest =
+        (cur_wall_hash[0] != '\0' && wall_find_manifest_by_hash(net, cur_wall_hash) < 0);
+    const bool need_manifest =
+        (net->wall_manifest_count == 0u && (now - net->wall_last_manifest_ms >= 900u)) ||
+        (cur_missing_manifest && (now - net->wall_last_manifest_ms >= 1200u)) ||
+        (net->wall_manifest_count < 18u && (now - net->wall_last_manifest_ms >= 2000u)) ||
+        (queue_changed && (now - net->wall_last_manifest_ms >= 1500u)) ||
+        (now - net->wall_last_manifest_ms >= 25000u);
+
+    if (need_manifest) {
+        net->wall_last_queue_total = queue_total;
+        (void)fetch_wall_manifest(net, host, port);
+    }
+
+    if (net->wall_manifest_count == 0u) {
+        return false;
+    }
+
+    const int cur_manifest_idx = wall_find_manifest_by_hash(net, cur_wall_hash);
+
+    /* Phase 1: Fill any empty wall slots in a pleasing center-outward bloom order. */
+    static const uint8_t k_fill_order[MUSIC_WALL_TILE_COUNT] = {4, 0, 8, 2, 6, 1, 7, 3, 5};
+    int target_slot = -1;
+    int empty_remaining = 0;
+    for (int i = 0; i < MUSIC_WALL_TILE_COUNT; ++i) {
+        uint8_t s = k_fill_order[i];
+        if (!net->wall_slot_hash[s][0]) {
+            if (target_slot < 0) target_slot = (int)s;
+            empty_remaining++;
+        }
+    }
+
+    int chosen_entry = -1;
+    if (target_slot >= 0) {
+        /* Place the currently playing album on the very first slot (center) so it's
+         * immediately visible and highlighted as soon as the Cover Wall opens. */
+        if (cur_manifest_idx >= 0 && !wall_hash_visible(net, cur_wall_hash)) {
+            chosen_entry = cur_manifest_idx;
+        } else {
+            uint32_t start = wall_next_rand(net) % net->wall_manifest_count;
+            for (uint8_t k = 0; k < net->wall_manifest_count; ++k) {
+                uint8_t idx = (uint8_t)((start + k) % net->wall_manifest_count);
+                if (!wall_hash_visible(net, net->wall_manifest[idx].hash)) {
+                    chosen_entry = (int)idx;
+                    break;
+                }
+            }
+            /* Only duplicate an already-visible cover if playlist itself has < 9 tracks
+             * (or if manifest is still warming up and we have fewer than 3 tiles shown). */
+            if (chosen_entry < 0 &&
+                (queue_total <= net->wall_manifest_count || empty_remaining > (MUSIC_WALL_TILE_COUNT - 3))) {
+                chosen_entry = (int)start;
+            }
+        }
+    } else {
+        /* Phase 2A: If the currently playing song isn't on the 9-tile wall yet,
+         * flip it onto the wall immediately so the playing highlight is always visible. */
+        if (cur_manifest_idx >= 0 && !wall_hash_visible(net, cur_wall_hash) &&
+            (now - net->wall_last_swap_ms) >= 450u) {
+            int dup = wall_find_duplicate_slot(net, cur_wall_hash);
+            if (dup >= 0) {
+                target_slot = dup;
+            } else {
+                uint8_t cands[MUSIC_WALL_TILE_COUNT];
+                uint8_t cn = 0;
+                for (uint8_t s = 0; s < MUSIC_WALL_TILE_COUNT; ++s) {
+                    if ((int8_t)s != net->wall_prev_slot_a) {
+                        cands[cn++] = s;
+                    }
+                }
+                target_slot = cn > 0 ? (int)cands[wall_next_rand(net) % cn] : 4;
+            }
+            chosen_entry = cur_manifest_idx;
+        } else {
+            /* Phase 2B: Heal any duplicate tiles left over from early warmup. */
+            int dup = wall_find_duplicate_slot(net, cur_wall_hash);
+            if (dup >= 0 && (now - net->wall_last_swap_ms) >= 700u) {
+                uint32_t start = wall_next_rand(net) % net->wall_manifest_count;
+                for (uint8_t k = 0; k < net->wall_manifest_count; ++k) {
+                    uint8_t idx = (uint8_t)((start + k) % net->wall_manifest_count);
+                    if (!wall_hash_visible(net, net->wall_manifest[idx].hash)) {
+                        target_slot = dup;
+                        chosen_entry = (int)idx;
+                        break;
+                    }
+                }
+            }
+            /* Phase 2C: Living Cover Wall — replace one non-playing tile every 2.6 seconds. */
+            if (chosen_entry < 0) {
+                if (net->wall_manifest_count < 2u || (now - net->wall_last_swap_ms) < 2600u) {
+                    return false;
+                }
+                uint8_t candidates[MUSIC_WALL_TILE_COUNT];
+                uint8_t cand_n = 0;
+                for (uint8_t s = 0; s < MUSIC_WALL_TILE_COUNT; ++s) {
+                    if (cur_wall_hash[0] &&
+                        strcmp(net->wall_slot_hash[s], cur_wall_hash) == 0) {
+                        continue; /* Protect the currently playing tile from random swap-out */
+                    }
+                    if ((int8_t)s != net->wall_prev_slot_a && (int8_t)s != net->wall_prev_slot_b) {
+                        candidates[cand_n++] = s;
+                    }
+                }
+                if (cand_n == 0u) {
+                    for (uint8_t s = 0; s < MUSIC_WALL_TILE_COUNT; ++s) {
+                        if (!cur_wall_hash[0] ||
+                            strcmp(net->wall_slot_hash[s], cur_wall_hash) != 0) {
+                            candidates[cand_n++] = s;
+                        }
+                    }
+                }
+                if (cand_n == 0u) {
+                    return false;
+                }
+                target_slot = (int)candidates[wall_next_rand(net) % cand_n];
+
+                uint32_t start = wall_next_rand(net) % net->wall_manifest_count;
+                for (uint8_t k = 0; k < net->wall_manifest_count; ++k) {
+                    uint8_t idx = (uint8_t)((start + k) % net->wall_manifest_count);
+                    if (!wall_hash_visible(net, net->wall_manifest[idx].hash)) {
+                        chosen_entry = (int)idx;
+                        break;
+                    }
+                }
+                if (chosen_entry < 0) {
+                    for (uint8_t k = 0; k < net->wall_manifest_count; ++k) {
+                        uint8_t idx = (uint8_t)((start + k) % net->wall_manifest_count);
+                        if (strcmp(net->wall_manifest[idx].hash, net->wall_slot_hash[target_slot]) != 0) {
+                            chosen_entry = (int)idx;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (target_slot < 0 || chosen_entry < 0) {
+        return false;
+    }
+
+    const wall_manifest_entry_t ent = net->wall_manifest[chosen_entry];
+    char url[160];
+    snprintf(url, sizeof(url), "http://%.48s:%u/artwork/%.23s", host, (unsigned)port, ent.hash);
+    uint8_t *jpeg = NULL;
+    size_t jpeg_len = 0;
+    if (!http_get_small_buffer(net, url, 65536u, &jpeg, &jpeg_len)) {
+        net->wall_last_swap_ms = monotonic_ms();
+        return false;
+    }
+
+    memcpy(net->wall_slot_hash[target_slot], ent.hash, MUSIC_STR_HASH_MAX);
+    net->wall_slot_hash[target_slot][MUSIC_STR_HASH_MAX - 1] = '\0';
+    net->wall_prev_slot_b = net->wall_prev_slot_a;
+    net->wall_prev_slot_a = (int8_t)target_slot;
+    net->wall_last_swap_ms = monotonic_ms();
+
+    net->config.wall_tile_cb((uint8_t)target_slot, ent.queue_index, ent.hash,
+                             jpeg, jpeg_len, net->config.wall_tile_ctx);
+    free(jpeg);
+    return (empty_remaining > 1);
+}
+
 static void music_asset_task(void *arg)
 {
     music_net_handle_t net = arg;
+    TickType_t wait_ticks = pdMS_TO_TICKS(400);
 
     while (!atomic_load(&net->stop_requested)) {
-        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(400));
+        (void)ulTaskNotifyTake(pdTRUE, wait_ticks);
         if (atomic_load(&net->stop_requested)) {
             break;
         }
@@ -715,6 +1088,11 @@ static void music_asset_task(void *arg)
             }
             failed_mask &= ~(1u << next_slot);
         }
+
+        bool wall_filling = step_wall_fetcher(net);
+        wait_ticks = wall_filling ? pdMS_TO_TICKS(70)
+                                  : (atomic_load(&net->wall_active) ? pdMS_TO_TICKS(250)
+                                                                    : pdMS_TO_TICKS(400));
     }
 
     vTaskDelete(NULL);
@@ -1189,6 +1567,9 @@ esp_err_t music_net_create(const music_net_config_t *config,
     net->config.wifi_password = NULL;
     net->config.static_host = NULL;
 
+    atomic_init(&net->wall_active, false);
+    net->wall_prev_slot_a = -1;
+    net->wall_prev_slot_b = -1;
     net->snapshot.conn_state = MUSIC_CONN_DISCONNECTED;
     net->snapshot.volume_percent = -1;
     snprintf(net->snapshot.source_mode, sizeof(net->snapshot.source_mode), "auto");
@@ -1402,4 +1783,13 @@ esp_err_t music_net_send_command(music_net_handle_t net, music_command_msg_t msg
         atomic_store(&net->reconnect_requested, true);
     }
     return xQueueSend(net->cmd_queue, &msg, 0) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
+void music_net_set_wall_active(music_net_handle_t net, bool active)
+{
+    if (!net) return;
+    bool prev = atomic_exchange(&net->wall_active, active);
+    if (active && !prev && net->asset_task) {
+        xTaskNotifyGive(net->asset_task);
+    }
 }

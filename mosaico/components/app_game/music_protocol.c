@@ -514,6 +514,10 @@ bool music_protocol_parse_state(const char *json,
             if (!parse_json_string(json, len, &pos, out->artwork_hash, sizeof(out->artwork_hash))) {
                 return false;
             }
+        } else if (strcmp(key, "wall_hash") == 0) {
+            if (!parse_json_string(json, len, &pos, out->wall_hash, sizeof(out->wall_hash))) {
+                return false;
+            }
         } else if (strcmp(key, "glyph_hash") == 0) {
             if (!parse_json_string(json, len, &pos, out->glyph_hash, sizeof(out->glyph_hash))) {
                 return false;
@@ -636,6 +640,14 @@ size_t music_protocol_format_command(music_command_msg_t msg,
         written = snprintf(out, out_len,
                            "{\"type\":\"cmd\",\"cmd\":\"queue_play\",\"index\":%ld}",
                            (long)msg.value);
+        break;
+    case MUSIC_CMD_WALL_PLAY:
+        if (!msg.arg[0]) {
+            return 0;
+        }
+        written = snprintf(out, out_len,
+                           "{\"type\":\"cmd\",\"cmd\":\"wall_play\",\"hash\":\"%.23s\"}",
+                           msg.arg);
         break;
     case MUSIC_CMD_REFRESH:
         written = snprintf(out, out_len, "{\"type\":\"cmd\",\"cmd\":\"refresh\"}");

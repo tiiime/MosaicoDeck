@@ -28,7 +28,7 @@ final class MediaAssetStore {
     private var glyphCache: [UInt64: RenderedGlyph] = [:]
     private var glyphOrder: [UInt64] = []
 
-    private let maxCacheEntries = 128
+    private let maxCacheEntries = 512
     private let maxGlyphCache = 4096
 
     static func sha256Hex(_ data: Data) -> String {
@@ -87,6 +87,10 @@ final class MediaAssetStore {
 
     func prepareArtworkLow(_ raw: Data, cacheHint: String) -> String {
         prepareArtworkSized(raw, cacheHint: cacheHint, size: 120, quality: 0.72)
+    }
+
+    func prepareArtworkTile(_ raw: Data, cacheHint: String) -> String {
+        prepareArtworkSized(raw, cacheHint: cacheHint, size: 160, quality: 0.76)
     }
 
     func prepareArtworkHD(_ raw: Data, cacheHint: String) -> String {

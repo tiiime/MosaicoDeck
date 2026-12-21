@@ -25,6 +25,12 @@ typedef enum {
 } app_page_t;
 
 typedef enum {
+    APP_DRAWER_WALL = 0,
+    APP_DRAWER_LYRICS = 1,
+    APP_DRAWER_QUEUE = 2,
+} app_drawer_tab_t;
+
+typedef enum {
     APP_TOAST_NONE = 0,
     APP_TOAST_PLAY,
     APP_TOAST_PAUSE,
@@ -84,6 +90,7 @@ typedef struct {
     int32_t ripple_y;
 
     /* Drawer state */
+    app_drawer_tab_t drawer_tab;
     bool on_queue_tab;
     bool drawer_hud_visible;
     float drawer_hud_alpha;
@@ -142,8 +149,20 @@ const music_snapshot_t *app_game_music(const app_game_handle_t handle);
 /** Pop one UI-triggered command to send to Mac Core. Returns true if a command was popped. */
 bool app_game_pop_command(app_game_handle_t handle, music_command_msg_t *out_msg);
 
-/** Restore the last visible page/tab after a deep-sleep reboot. */
-void app_game_restore_page(app_game_handle_t handle, app_page_t page, bool on_queue_tab);
+/** Restore the last visible page/tab after a deep-sleep or cold reboot. */
+void app_game_restore_page(app_game_handle_t handle, app_page_t page, app_drawer_tab_t drawer_tab);
+
+/** Bind a cover asset hash and playlist index to a 3x3 cover wall slot (0..8). */
+void app_game_set_wall_slot(app_game_handle_t handle,
+                            uint8_t slot,
+                            const char *hash,
+                            int16_t queue_index);
+
+/** Pop a pending Cover Wall Hero-zoom trigger (returns true once with slot 0..8). */
+bool app_game_pop_wall_hero(app_game_handle_t handle, uint8_t *out_slot);
+
+/** Seamlessly snap to Cover page after a Cover Wall Hero-zoom finishes (fades HUD in). */
+void app_game_enter_cover_from_hero(app_game_handle_t handle);
 
 /** Populate a built-in deterministic demo state (used on Host simulator). */
 void app_game_load_demo_state(app_game_handle_t handle);
