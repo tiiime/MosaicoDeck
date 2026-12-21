@@ -25,9 +25,13 @@ typedef enum {
 } app_page_t;
 
 typedef enum {
-    APP_DRAWER_WALL = 0,
-    APP_DRAWER_LYRICS = 1,
-    APP_DRAWER_QUEUE = 2,
+    APP_TOP_WALL = 0,
+    APP_TOP_SETTINGS = 1,
+} app_top_tab_t;
+
+typedef enum {
+    APP_DRAWER_LYRICS = 0,
+    APP_DRAWER_QUEUE = 1,
 } app_drawer_tab_t;
 
 typedef enum {
@@ -89,7 +93,8 @@ typedef struct {
     int32_t ripple_x;
     int32_t ripple_y;
 
-    /* Drawer state */
+    /* Top row (Wall | Settings) & Drawer (Lyrics | Queue) state */
+    app_top_tab_t top_tab;
     app_drawer_tab_t drawer_tab;
     bool on_queue_tab;
     bool drawer_hud_visible;
@@ -149,8 +154,11 @@ const music_snapshot_t *app_game_music(const app_game_handle_t handle);
 /** Pop one UI-triggered command to send to Mac Core. Returns true if a command was popped. */
 bool app_game_pop_command(app_game_handle_t handle, music_command_msg_t *out_msg);
 
-/** Restore the last visible page/tab after a deep-sleep or cold reboot. */
-void app_game_restore_page(app_game_handle_t handle, app_page_t page, app_drawer_tab_t drawer_tab);
+/** Restore the last visible page/tabs after a deep-sleep or cold reboot. */
+void app_game_restore_page(app_game_handle_t handle,
+                           app_page_t page,
+                           app_top_tab_t top_tab,
+                           app_drawer_tab_t drawer_tab);
 
 /** Bind a cover asset hash and playlist index to a 3x3 cover wall slot (0..8). */
 void app_game_set_wall_slot(app_game_handle_t handle,

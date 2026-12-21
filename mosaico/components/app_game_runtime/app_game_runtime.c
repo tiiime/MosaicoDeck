@@ -73,14 +73,15 @@ static int64_t s_last_diag_log_ms;
 #define WAKE_GLYPH_MAX_BYTES 16000U
 #define WAKE_COVER_MAX_BYTES 22000U
 #define WAKE_SNAPSHOT_MAGIC 0x57414B45u
-#define WAKE_SNAPSHOT_VERSION 4u
+#define WAKE_SNAPSHOT_VERSION 5u
 
 typedef struct {
     uint32_t magic;
     uint16_t version;
     uint8_t page;
+    uint8_t top_tab;
     uint8_t drawer_tab;
-    uint32_t reserved;
+    uint8_t reserved[3];
     music_snapshot_t snap;
 } wake_snapshot_record_t;
 #endif
@@ -611,11 +612,15 @@ static uint32_t fnv1a_bytes(const void *data, size_t len)
     return h ? h : 1u;
 }
 
-static uint32_t compute_snap_hash(const music_snapshot_t *snap, app_page_t page, app_drawer_tab_t drawer_tab)
+static uint32_t compute_snap_hash(const music_snapshot_t *snap,
+                                  app_page_t page,
+                                  app_top_tab_t top_tab,
+                                  app_drawer_tab_t drawer_tab)
 {
     uint32_t h = 2166136261u;
-    const uint8_t meta[4] = {
+    const uint8_t meta[5] = {
         (uint8_t)page,
+        (uint8_t)top_tab,
         (uint8_t)drawer_tab,
         snap && snap->has_track ? 1u : 0u,
         snap && snap->hide_queue ? 1u : 0u,
@@ -838,7 +843,7 @@ static void persist_wake_state(host_state_t *st, bool force_snap)
     snap.snapshot_ms = now;
 
     const app_game_snapshot_t ui = app_game_read(st->game);
-    const uint32_t snap_h = compute_snap_hash(&snap, ui.target_page, ui.drawer_tab);
+    const uint32_t snap_h = compute_snap_hash(&snap, ui.target_page, ui.top_tab, ui.drawer_tab);
     const uint32_t glyph_h = atomic_load(&st->wake_glyph_hash);
     const uint32_t cover_h = atomic_load(&st->wake_cover_hash);
 
@@ -864,8 +869,9 @@ static void persist_wake_state(host_state_t *st, bool force_snap)
             .magic = WAKE_SNAPSHOT_MAGIC,
             .version = WAKE_SNAPSHOT_VERSION,
             .page = (uint8_t)ui.target_page,
+            .top_tab = (uint8_t)ui.top_tab,
             .drawer_tab = (uint8_t)ui.drawer_tab,
-            .reserved = 0,
+            .reserved = {0, 0, 0},
             .snap = snap,
         };
         (void)nvs_erase_key(nvs, "wk_snap");
@@ -922,7 +928,8 @@ static void on_net_power_off_cb(void *ctx)
 }
 
 static bool restore_wake_state(host_state_t *st, music_snapshot_t *out_snap,
-                               app_page_t *out_page, app_drawer_tab_t *out_drawer_tab)
+                               app_page_t *out_page, app_top_tab_t *out_top_tab,
+                               app_drawer_tab_t *out_drawer_tab)
 {
     nvs_handle_t nvs = 0;
     if (nvs_open(NVS_NAMESPACE_LOCAL, NVS_READONLY, &nvs) != ESP_OK) {
@@ -980,11 +987,14 @@ static bool restore_wake_state(host_state_t *st, music_snapshot_t *out_snap,
     out_snap->snapshot_ms = monotonic_ms();
     out_snap->timestamp_ms = 0;
     if (out_page) *out_page = (app_page_t)rec.page;
+    if (out_top_tab) *out_top_tab = (app_top_tab_t)rec.top_tab;
     if (out_drawer_tab) *out_drawer_tab = (app_drawer_tab_t)rec.drawer_tab;
     st->saved_snap_hash = compute_snap_hash(&rec.snap, (app_page_t)rec.page,
+                                            (app_top_tab_t)rec.top_tab,
                                             (app_drawer_tab_t)rec.drawer_tab);
-    ESP_LOGI(TAG, "Restored boot/wake state: track=%s page=%u tab=%u",
-             out_snap->has_track ? "yes" : "no", (unsigned)rec.page, (unsigned)rec.drawer_tab);
+    ESP_LOGI(TAG, "Restored boot/wake state: track=%s page=%u top=%u drawer=%u",
+             out_snap->has_track ? "yes" : "no", (unsigned)rec.page,
+             (unsigned)rec.top_tab, (unsigned)rec.drawer_tab);
     return true;
 }
 
@@ -1019,12 +1029,14 @@ static void start_native_network(host_state_t *st)
 
     music_snapshot_t restored_snap;
     app_page_t restored_page = APP_PAGE_COVER;
+    app_top_tab_t restored_top_tab = APP_TOP_WALL;
     app_drawer_tab_t restored_drawer_tab = APP_DRAWER_LYRICS;
     const int64_t restore_start_us = esp_timer_get_time();
-    const bool restored = restore_wake_state(st, &restored_snap, &restored_page, &restored_drawer_tab);
+    const bool restored = restore_wake_state(st, &restored_snap, &restored_page,
+                                             &restored_top_tab, &restored_drawer_tab);
     if (restored) {
         app_game_set_music(st->game, &restored_snap, monotonic_ms());
-        app_game_restore_page(st->game, restored_page, restored_drawer_tab);
+        app_game_restore_page(st->game, restored_page, restored_top_tab, restored_drawer_tab);
     }
     diag_mark(101, 0, 0, (uint32_t)((esp_timer_get_time() - restore_start_us) / 1000LL));
 
@@ -1979,6 +1991,19 @@ static void render_wall_hero_overlay(const host_state_t *st,
     }
 }
 
+static void render_top_page(const host_state_t *st,
+                            const app_game_snapshot_t *snap,
+                            const music_snapshot_t *m,
+                            int oy)
+{
+    if (oy <= -GAME_HEIGHT || oy >= GAME_HEIGHT) return;
+    if (!m->hide_queue && snap->top_tab == APP_TOP_WALL) {
+        render_wall_grid(st, snap, m, oy);
+    } else {
+        render_settings_page(snap, m, oy);
+    }
+}
+
 static void render_drawer_page(const host_state_t *st,
                                const app_game_snapshot_t *snap,
                                const music_snapshot_t *m,
@@ -1991,54 +2016,36 @@ static void render_drawer_page(const host_state_t *st,
     const int py = snap->pointer_y;
     const float hud_a = snap->drawer_hud_alpha;
     const app_drawer_tab_t tab = m->hide_queue ? APP_DRAWER_LYRICS : snap->drawer_tab;
-    const bool show_wall = (tab == APP_DRAWER_WALL);
     const bool show_queue = (tab == APP_DRAWER_QUEUE);
 
-    if (show_wall) {
-        /* Pure edge-to-edge 3x3 Cover Wall without a top tab bar. */
-        render_wall_grid(st, snap, m, oy);
-        return;
-    } else if (st->has_cover_tex) {
-        /* Keep the album cover clearly visible behind the drawer/lyrics. */
+    if (st->has_cover_tex) {
+        /* Keep the album cover clearly visible behind lyrics & playlist. */
         draw_rtex(st->cover_tex, 0.0f, (float)oy, 480.0f, 480.0f, PX_WHITE);
         DrawRectangle(0, oy, 480, 480, (Color){9, 9, 16, 140});
     } else {
         DrawRectangle(0, oy, 480, 480, (Color){9, 9, 16, 240});
     }
 
-    /* Sharp 2px-Bordered Segmented Tab Bar (auto-fades with HUD) */
+    /* Sharp 2px-Bordered 2-Tab Segmented Bar: LYRICS | LIST (auto-fades with HUD) */
     if (hud_a > 0.02f) {
+        draw_px_panel(76, oy + 18, 328, 42,
+                      color_mul_alpha(PX_SURFACE, hud_a),
+                      color_mul_alpha(PX_BORDER, hud_a), 4);
         if (m->hide_queue) {
-            draw_px_panel(76, oy + 18, 328, 42,
-                          color_mul_alpha(PX_SURFACE, hud_a),
-                          color_mul_alpha(PX_BORDER, hud_a), 4);
             DrawRectangle(80, oy + 22, 320, 34, color_mul_alpha(PX_ACCENT, hud_a));
             DrawRectangle(80, oy + 22, 320, 2, (Color){255, 255, 255, (uint8_t)(70 * hud_a)});
             int lw = measure_silk_str("LYRICS", 2);
             draw_silk_str("LYRICS", 240 - lw / 2, oy + 34, 2,
                           color_mul_alpha(PX_WHITE, hud_a), false);
         } else {
-            draw_px_panel(36, oy + 18, 408, 42,
-                          color_mul_alpha(PX_SURFACE, hud_a),
-                          color_mul_alpha(PX_BORDER, hud_a), 4);
-            const int seg_x[3] = {40, 174, 308};
-            const int seg_w[3] = {132, 132, 132};
-            const int active_i = (int)tab;
-            DrawRectangle(seg_x[active_i], oy + 22, seg_w[active_i], 34,
-                          color_mul_alpha(PX_ACCENT, hud_a));
-            DrawRectangle(seg_x[active_i], oy + 22, seg_w[active_i], 2,
-                          (Color){255, 255, 255, (uint8_t)(70 * hud_a)});
-            DrawRectangle(172, oy + 20, 2, 38, color_mul_alpha(PX_BORDER, hud_a));
-            DrawRectangle(306, oy + 20, 2, 38, color_mul_alpha(PX_BORDER, hud_a));
-
-            int ww = measure_silk_str("WALL", 2);
-            draw_silk_str("WALL", seg_x[0] + (seg_w[0] - ww) / 2, oy + 34, 2,
-                          color_mul_alpha(show_wall ? PX_WHITE : PX_MUTED, hud_a), false);
+            const int active_x = show_queue ? 242 : 80;
+            DrawRectangle(active_x, oy + 22, 158, 34, color_mul_alpha(PX_ACCENT, hud_a));
+            DrawRectangle(active_x, oy + 22, 158, 2, (Color){255, 255, 255, (uint8_t)(70 * hud_a)});
+            DrawRectangle(239, oy + 20, 2, 38, color_mul_alpha(PX_BORDER, hud_a));
 
             int lw = measure_silk_str("LYRICS", 2);
-            draw_silk_str("LYRICS", seg_x[1] + (seg_w[1] - lw) / 2, oy + 34, 2,
-                          color_mul_alpha((tab == APP_DRAWER_LYRICS) ? PX_WHITE : PX_MUTED, hud_a),
-                          false);
+            draw_silk_str("LYRICS", 159 - lw / 2, oy + 34, 2,
+                          color_mul_alpha(!show_queue ? PX_WHITE : PX_MUTED, hud_a), false);
 
             char qtab[20];
             if (snap->connected && m->queue_total > 0u) {
@@ -2047,13 +2054,9 @@ static void render_drawer_page(const host_state_t *st,
                 snprintf(qtab, sizeof(qtab), "QUEUE");
             }
             int qw = measure_silk_str(qtab, 2);
-            draw_silk_str(qtab, seg_x[2] + (seg_w[2] - qw) / 2, oy + 34, 2,
+            draw_silk_str(qtab, 321 - qw / 2, oy + 34, 2,
                           color_mul_alpha(show_queue ? PX_WHITE : PX_MUTED, hud_a), false);
         }
-    }
-
-    if (show_wall) {
-        return;
     }
 
     /* Dynamic content area: expands to full screen as the HUD fades out. */
@@ -2686,8 +2689,8 @@ after_assets:
         const music_snapshot_t *cur_m = app_game_music(st->game);
         const bool wall_on = !st->wall_hero_active &&
                              cur_ui.connected && cur_m && !cur_m->hide_queue &&
-                             cur_ui.target_page == APP_PAGE_DRAWER &&
-                             cur_ui.drawer_tab == APP_DRAWER_WALL;
+                             (cur_ui.target_page == APP_PAGE_SETTINGS || cur_ui.cam_y < 420.0f) &&
+                             cur_ui.top_tab == APP_TOP_WALL;
         if (st->net) {
             music_net_set_wall_active(st->net, wall_on);
         }
@@ -2726,7 +2729,7 @@ after_assets:
         const app_game_snapshot_t ui = app_game_read(st->game);
         const music_snapshot_t *m = app_game_music(st->game);
         if (ui.connected && ui.has_track && m) {
-            const uint32_t snap_h = compute_snap_hash(m, ui.target_page, ui.drawer_tab);
+            const uint32_t snap_h = compute_snap_hash(m, ui.target_page, ui.top_tab, ui.drawer_tab);
             const uint32_t glyph_h = atomic_load(&st->wake_glyph_hash);
             const uint32_t cover_h = atomic_load(&st->wake_cover_hash);
             const bool dirty = (snap_h != st->saved_snap_hash) ||
@@ -2797,7 +2800,7 @@ static int render(void *value)
         render_wall_hero_overlay(st, &snap, m);
         render_quick_adjust_overlay(&snap);
     } else {
-        render_settings_page(&snap, m, 0 - cam);
+        render_top_page(st, &snap, m, 0 - cam);
         render_cover_page(st, &snap, m, 480 - cam);
         render_drawer_page(st, &snap, m, 960 - cam);
         render_toast_overlay(&snap);

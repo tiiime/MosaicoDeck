@@ -11,6 +11,7 @@ typedef enum {
     DRAG_NONE = 0,
     DRAG_PAGE_V,
     DRAG_COVER_H,
+    DRAG_TOP_H,
     DRAG_DRAWER_H,
     DRAG_VOL_SLIDER,
     DRAG_QUEUE_LIST,
@@ -73,7 +74,9 @@ struct app_game {
     int32_t ripple_x;
     int32_t ripple_y;
 
-    /* Drawer state */
+    /* Top row (Wall | Settings) & Drawer (Lyrics | Queue) state */
+    app_top_tab_t top_tab;
+    float top_drag_x;
     app_drawer_tab_t drawer_tab;
     float lyrics_scroll_y;
     float queue_scroll_y;
@@ -172,11 +175,6 @@ static void wake_cover_hud(struct app_game *g)
 static void wake_drawer_hud(struct app_game *g)
 {
     if (g->cover_locked) {
-        return;
-    }
-    if (g->drawer_tab == APP_DRAWER_WALL && !g->music.hide_queue) {
-        g->drawer_hud_visible = false;
-        g->drawer_hud_timer = 0.0f;
         return;
     }
     g->drawer_hud_visible = true;
@@ -302,57 +300,53 @@ static void handle_cover_tap(struct app_game *g, int32_t x, int32_t y)
     push_cmd(g, MUSIC_CMD_PLAY_PAUSE, 0);
 }
 
+static void handle_wall_tap(struct app_game *g, int32_t x, int32_t y)
+{
+    int32_t col = clamp_i32(x / 160, 0, 2);
+    int32_t row = clamp_i32(y / 160, 0, 2);
+    int32_t slot = row * 3 + col;
+    if (g->wall_slot_hash[slot][0]) {
+        if (g->music.wall_hash[0] &&
+            strcmp(g->wall_slot_hash[slot], g->music.wall_hash) == 0) {
+            if (!g->music.playing) {
+                g->music.playing = true;
+                push_cmd(g, MUSIC_CMD_PLAY_PAUSE, 0);
+            }
+        } else {
+            g->music.playing = true;
+            push_cmd_arg(g, MUSIC_CMD_WALL_PLAY,
+                         (int32_t)g->wall_slot_queue_idx[slot],
+                         g->wall_slot_hash[slot]);
+        }
+        g->pending_wall_hero = true;
+        g->pending_wall_hero_slot = (uint8_t)slot;
+    } else if (g->wall_slot_queue_idx[slot] >= 0) {
+        g->music.playing = true;
+        push_cmd(g, MUSIC_CMD_QUEUE_PLAY, (int32_t)g->wall_slot_queue_idx[slot]);
+        g->pending_wall_hero = true;
+        g->pending_wall_hero_slot = (uint8_t)slot;
+    } else {
+        trigger_ripple(g, x, y);
+    }
+}
+
 static void handle_drawer_tap(struct app_game *g, int32_t x, int32_t y)
 {
-    /* Top segmented tabs: y=18..64, x=36..444 */
-    if (y >= 14 && y <= 68 && x >= 36 && x <= 444) {
+    /* Top 2-tab segmented bar: y=18..64, x=76..404 (LYRICS | LIST) */
+    if (y >= 14 && y <= 68 && x >= 76 && x <= 404) {
         if (g->music.hide_queue) {
             g->drawer_tab = APP_DRAWER_LYRICS;
             return;
         }
-        if (x < 176) {
-            g->drawer_tab = APP_DRAWER_WALL;
-            wake_drawer_hud(g);
-        } else if (x < 304) {
+        if (x < 240) {
             g->drawer_tab = APP_DRAWER_LYRICS;
-            wake_drawer_hud(g);
         } else if (g->drawer_tab != APP_DRAWER_QUEUE) {
             g->drawer_tab = APP_DRAWER_QUEUE;
-            wake_drawer_hud(g);
             g->queue_scroll_y = 0.0f;
             g->queue_scroll_vy = 0.0f;
             push_cmd(g, MUSIC_CMD_QUEUE_SYNC, 0);
         }
-        return;
-    }
-
-    if (g->drawer_tab == APP_DRAWER_WALL) {
-        int32_t col = clamp_i32(x / 160, 0, 2);
-        int32_t row = clamp_i32(y / 160, 0, 2);
-        int32_t slot = row * 3 + col;
-        if (g->wall_slot_hash[slot][0]) {
-            if (g->music.wall_hash[0] &&
-                strcmp(g->wall_slot_hash[slot], g->music.wall_hash) == 0) {
-                if (!g->music.playing) {
-                    g->music.playing = true;
-                    push_cmd(g, MUSIC_CMD_PLAY_PAUSE, 0);
-                }
-            } else {
-                g->music.playing = true;
-                push_cmd_arg(g, MUSIC_CMD_WALL_PLAY, (int32_t)g->wall_slot_queue_idx[slot],
-                             g->wall_slot_hash[slot]);
-            }
-            g->pending_wall_hero = true;
-            g->pending_wall_hero_slot = (uint8_t)slot;
-        } else if (g->wall_slot_queue_idx[slot] >= 0) {
-            g->music.playing = true;
-            push_cmd(g, MUSIC_CMD_QUEUE_PLAY, (int32_t)g->wall_slot_queue_idx[slot]);
-            g->pending_wall_hero = true;
-            g->pending_wall_hero_slot = (uint8_t)slot;
-        } else {
-            wake_drawer_hud(g);
-            trigger_ripple(g, x, y);
-        }
+        wake_drawer_hud(g);
         return;
     }
 
@@ -421,6 +415,8 @@ app_game_err_t app_game_create(const app_game_config_t *config, app_game_handle_
     g->drawer_hud_visible = true;
     g->drawer_hud_timer = DRAWER_HUD_TIMEOUT_S;
     g->drawer_hud_alpha = 1.0f;
+    g->top_tab = APP_TOP_WALL;
+    g->top_drag_x = 0.0f;
     g->drawer_drag_x = 0.0f;
     g->drawer_tab = APP_DRAWER_LYRICS;
     for (int i = 0; i < 9; ++i) g->wall_slot_queue_idx[i] = -1;
@@ -452,6 +448,8 @@ void app_game_reset(app_game_handle_t handle)
     handle->cam_y = 480.0f;
     handle->cam_vy = 0.0f;
     handle->cover_drag_x = 0.0f;
+    handle->top_tab = APP_TOP_WALL;
+    handle->top_drag_x = 0.0f;
     handle->drawer_tab = APP_DRAWER_LYRICS;
     handle->pending_wall_hero = false;
     handle->pending_wall_hero_slot = 0u;
@@ -635,8 +633,10 @@ static void process_pointer(struct app_game *g, float dt)
             g->auto_lock_countdown = (float)g->auto_lock_seconds;
         }
 
-        /* Check direct volume slider grab on Settings page (track y=244..282) */
-        if (!g->cover_locked && g->target_page == APP_PAGE_SETTINGS &&
+        /* Check direct volume slider grab on Settings sub-page (track y=182..244) */
+        const bool on_settings = (g->target_page == APP_PAGE_SETTINGS) &&
+                                 (g->top_tab == APP_TOP_SETTINGS || g->music.hide_queue);
+        if (!g->cover_locked && on_settings &&
             y >= 182 && y <= 244 && x >= 44 && x <= 436) {
             g->drag = DRAG_VOL_SLIDER;
             g->vol_dragging = true;
@@ -701,6 +701,9 @@ static void process_pointer(struct app_game *g, float dt)
             }
             if (g->target_page == APP_PAGE_COVER && iabs32(dx) > iabs32(dy) * 1.2f) {
                 g->drag = DRAG_COVER_H;
+            } else if (g->target_page == APP_PAGE_SETTINGS && !g->music.hide_queue &&
+                       iabs32(dx) > iabs32(dy) * 1.2f) {
+                g->drag = DRAG_TOP_H;
             } else if (g->target_page == APP_PAGE_DRAWER && iabs32(dx) > iabs32(dy) * 1.2f) {
                 g->drag = DRAG_DRAWER_H;
             } else if (g->target_page == APP_PAGE_DRAWER && g->drawer_tab == APP_DRAWER_QUEUE &&
@@ -717,6 +720,8 @@ static void process_pointer(struct app_game *g, float dt)
             g->cam_y = clamp_f(base_y - (float)dy, -32.0f, 992.0f);
         } else if (g->drag == DRAG_COVER_H) {
             g->cover_drag_x = clamp_f((float)dx * 0.55f, -120.0f, 120.0f);
+        } else if (g->drag == DRAG_TOP_H) {
+            g->top_drag_x = clamp_f((float)dx * 0.35f, -80.0f, 80.0f);
         } else if (g->drag == DRAG_DRAWER_H) {
             g->drawer_drag_x = clamp_f((float)dx * 0.35f, -80.0f, 80.0f);
         } else if (g->drag == DRAG_QUEUE_LIST) {
@@ -763,27 +768,32 @@ static void process_pointer(struct app_game *g, float dt)
             return;
         }
 
+        if (finished == DRAG_TOP_H) {
+            if (g->music.hide_queue) {
+                g->top_tab = APP_TOP_SETTINGS;
+                return;
+            }
+            if (dx <= -56 && g->top_tab == APP_TOP_WALL) {
+                g->top_tab = APP_TOP_SETTINGS;
+            } else if (dx >= 56 && g->top_tab == APP_TOP_SETTINGS) {
+                g->top_tab = APP_TOP_WALL;
+            }
+            return;
+        }
+
         if (finished == DRAG_DRAWER_H) {
             if (g->music.hide_queue) {
                 g->drawer_tab = APP_DRAWER_LYRICS;
                 wake_drawer_hud(g);
                 return;
             }
-            if (dx <= -56) {
-                if (g->drawer_tab == APP_DRAWER_WALL) {
-                    g->drawer_tab = APP_DRAWER_LYRICS;
-                } else if (g->drawer_tab == APP_DRAWER_LYRICS) {
-                    g->drawer_tab = APP_DRAWER_QUEUE;
-                    g->queue_scroll_y = 0.0f;
-                    g->queue_scroll_vy = 0.0f;
-                    push_cmd(g, MUSIC_CMD_QUEUE_SYNC, 0);
-                }
-            } else if (dx >= 56) {
-                if (g->drawer_tab == APP_DRAWER_QUEUE) {
-                    g->drawer_tab = APP_DRAWER_LYRICS;
-                } else if (g->drawer_tab == APP_DRAWER_LYRICS) {
-                    g->drawer_tab = APP_DRAWER_WALL;
-                }
+            if (dx <= -56 && g->drawer_tab == APP_DRAWER_LYRICS) {
+                g->drawer_tab = APP_DRAWER_QUEUE;
+                g->queue_scroll_y = 0.0f;
+                g->queue_scroll_vy = 0.0f;
+                push_cmd(g, MUSIC_CMD_QUEUE_SYNC, 0);
+            } else if (dx >= 56 && g->drawer_tab == APP_DRAWER_QUEUE) {
+                g->drawer_tab = APP_DRAWER_LYRICS;
             }
             wake_drawer_hud(g);
             return;
@@ -813,41 +823,14 @@ static void process_pointer(struct app_game *g, float dt)
         /* Clean tap! */
         if (iabs32(dx) <= 18 && iabs32(dy) <= 18) {
             if (g->target_page == APP_PAGE_SETTINGS) {
-                handle_settings_tap(g, x, y);
+                if (!g->music.hide_queue && g->top_tab == APP_TOP_WALL) {
+                    handle_wall_tap(g, x, y);
+                } else {
+                    handle_settings_tap(g, x, y);
+                }
             } else if (g->target_page == APP_PAGE_COVER) {
                 handle_cover_tap(g, x, y);
             } else {
-                if (g->drawer_tab == APP_DRAWER_WALL && !g->music.hide_queue) {
-                    /* Cover Wall has no top tab bar: every tap directly triggers
-                     * Hero play/zoom on the tapped 3x3 album tile. */
-                    int32_t col = clamp_i32(x / 160, 0, 2);
-                    int32_t row = clamp_i32(y / 160, 0, 2);
-                    int32_t slot = row * 3 + col;
-                    if (g->wall_slot_hash[slot][0]) {
-                        if (g->music.wall_hash[0] &&
-                            strcmp(g->wall_slot_hash[slot], g->music.wall_hash) == 0) {
-                            if (!g->music.playing) {
-                                g->music.playing = true;
-                                push_cmd(g, MUSIC_CMD_PLAY_PAUSE, 0);
-                            }
-                        } else {
-                            g->music.playing = true;
-                            push_cmd_arg(g, MUSIC_CMD_WALL_PLAY,
-                                         (int32_t)g->wall_slot_queue_idx[slot],
-                                         g->wall_slot_hash[slot]);
-                        }
-                        g->pending_wall_hero = true;
-                        g->pending_wall_hero_slot = (uint8_t)slot;
-                    } else if (g->wall_slot_queue_idx[slot] >= 0) {
-                        g->music.playing = true;
-                        push_cmd(g, MUSIC_CMD_QUEUE_PLAY, (int32_t)g->wall_slot_queue_idx[slot]);
-                        g->pending_wall_hero = true;
-                        g->pending_wall_hero_slot = (uint8_t)slot;
-                    } else {
-                        trigger_ripple(g, x, y);
-                    }
-                    return;
-                }
                 if (!g->drawer_hud_visible || g->drawer_hud_alpha < 0.55f) {
                     wake_drawer_hud(g);
                     trigger_ripple(g, x, y);
@@ -965,6 +948,12 @@ void app_game_update(app_game_handle_t handle)
         g->cover_drag_x *= 0.76f;
         if (fabsf(g->cover_drag_x) < 0.5f) {
             g->cover_drag_x = 0.0f;
+        }
+    }
+    if (g->drag != DRAG_TOP_H) {
+        g->top_drag_x *= 0.76f;
+        if (fabsf(g->top_drag_x) < 0.5f) {
+            g->top_drag_x = 0.0f;
         }
     }
     if (g->drag != DRAG_DRAWER_H) {
@@ -1141,6 +1130,7 @@ void app_game_set_music(app_game_handle_t handle,
                           strcmp(handle->last_track_artist, snap->artist_utf8) != 0);
     handle->music = *snap;
     if (handle->music.hide_queue) {
+        handle->top_tab = APP_TOP_SETTINGS;
         handle->drawer_tab = APP_DRAWER_LYRICS;
     }
     handle->last_now_ms = now_ms;
@@ -1223,22 +1213,29 @@ static void populate_demo_track(struct app_game *g, int idx)
     }
 }
 
-void app_game_restore_page(app_game_handle_t handle, app_page_t page, app_drawer_tab_t drawer_tab)
+void app_game_restore_page(app_game_handle_t handle,
+                           app_page_t page,
+                           app_top_tab_t top_tab,
+                           app_drawer_tab_t drawer_tab)
 {
     if (!handle) return;
     if (page != APP_PAGE_SETTINGS && page != APP_PAGE_COVER && page != APP_PAGE_DRAWER) {
         page = APP_PAGE_COVER;
     }
-    if (drawer_tab != APP_DRAWER_WALL && drawer_tab != APP_DRAWER_LYRICS &&
-        drawer_tab != APP_DRAWER_QUEUE) {
+    if (top_tab != APP_TOP_WALL && top_tab != APP_TOP_SETTINGS) {
+        top_tab = APP_TOP_WALL;
+    }
+    if (drawer_tab != APP_DRAWER_LYRICS && drawer_tab != APP_DRAWER_QUEUE) {
         drawer_tab = APP_DRAWER_LYRICS;
     }
     if (handle->music.hide_queue) {
+        top_tab = APP_TOP_SETTINGS;
         drawer_tab = APP_DRAWER_LYRICS;
     }
     handle->target_page = page;
     handle->cam_y = (float)page * 480.0f;
     handle->cam_vy = 0.0f;
+    handle->top_tab = top_tab;
     handle->drawer_tab = (page == APP_PAGE_DRAWER) ? drawer_tab : APP_DRAWER_LYRICS;
     handle->cover_hud_visible = true;
     handle->cover_hud_timer = COVER_HUD_TIMEOUT_S;
@@ -1354,6 +1351,7 @@ app_game_snapshot_t app_game_read(app_game_handle_t handle)
     snap.ripple_alpha = handle->ripple_alpha;
     snap.ripple_x = handle->ripple_x;
     snap.ripple_y = handle->ripple_y;
+    snap.top_tab = handle->top_tab;
     snap.drawer_tab = handle->drawer_tab;
     snap.on_queue_tab = (handle->drawer_tab == APP_DRAWER_QUEUE);
     snap.drawer_hud_visible = handle->drawer_hud_visible;
